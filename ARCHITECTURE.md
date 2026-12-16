@@ -1,0 +1,320 @@
+# Architecture
+
+This document describes how FlakeHunter is designed: what each component does, how data flows, what is stored where, how failures are handled, and what changes at larger scale. Decisions that were weighed against alternatives are listed at the end.
+
+## 1. Goals and non-goals
+
+**Goals**
+
+- Detect flaky tests from CI history and confirm them by controlled reruns.
+- Run untrusted customer code safely.
+- Stay correct and available when parts fail, including the LLM.
+- Be cheap to run: free-tier friendly, with per-tenant limits.
+- Produce measurable results (accuracy on planted and real flaky tests).
+
+**Non-goals (for now)**
+
+- Fixing tests automatically.
+- Supporting every language. The first target is JavaScript and TypeScript projects using Jest.
+- Perfect reproduction of every customer CI environment. Some flakes will come back as "not reproduced", and the report says so.
+
+## 2. System overview
+
+```
+ Developer pushes code
+          |
+          v
+ Customer CI (GitHub Actions) -- uploads JUnit XML artifact
+          |
+          v
+       GitHub --- webhook (metadata only) ---> API server (Express, behind Caddy)
+                                                  | verify HMAC, dedupe, enqueue, return 200
+                                                  v
+                                   Redis queue instance (BullMQ: ingest, investigate, explain)
+                  +---------------------------+---------------------------+
+                  v                           v                           v
+           Ingest worker                Rerun worker               Explain worker
+           download + parse             clone, build image,        calls Analysis service
+           JUnit, flag suspects         N sandboxed reruns                |
+                  |                           |                           v
+                  v                           v                 Analysis service (Python)
+        MongoDB / ClickHouse           Docker sandboxes         classifier, templates,
+                                       logs -> MinIO            LangChain (optional)
+                                                                          |
+                                                                          v
+                                                       GitHub issue + dashboard update
+
+ Dashboard (React) <--- REST + server-sent events ---> API server
+ Redis cache instance: tokens, dedupe keys, quotas, LLM answers, dashboard queries
+```
+
+## 3. Components
+
+| Component | Tech | Responsibility |
+| --- | --- | --- |
+| API server | Node, TypeScript, Express | Receives webhooks, serves dashboard API, GitHub OAuth login, live updates |
+| Ingest worker | Node, BullMQ | Downloads the JUnit report, stores per-test results, flags suspects, runs the admission gate |
+| Rerun worker | Node, BullMQ, dockerode | Clones the commit, builds or reuses an image, runs sandboxed reruns, computes the verdict |
+| Explain worker | Node, BullMQ | Takes explain jobs and calls the analysis service over HTTP |
+| Analysis service | Python, FastAPI | Cause classifier, report templates, optional LLM gateway (LangChain) |
+| Dashboard | React, TypeScript | Repos, flaky tests, investigation detail, trends |
+| Queue Redis | Redis, no eviction | BullMQ queues and job state |
+| Cache Redis | Redis, LRU eviction | Rebuildable data only |
+| MongoDB | MongoDB | Source of truth for tenants, runs, investigations, reports |
+| ClickHouse (later) | ClickHouse | Large per-test run history and analytics |
+| Object storage | MinIO or S3 | Logs, JUnit files, rerun output |
+| Image registry | Docker registry or local cache | Built images keyed by lockfile hash |
+
+The API server and workers are stateless. All state lives in the data stores, which is what allows them to be restarted or scaled freely.
+
+## 4. End-to-end flow
+
+### Phase 0: setup (once per customer)
+
+1. The customer installs the GitHub App and picks repositories. GitHub sends an `installation` webhook; a tenant and installation record are stored.
+2. The customer adds a workflow step that uploads the JUnit report as an artifact, and optionally a `.flakehunter.yml` with the test command, Node version and required services. Without it, the system detects `npm test` from `package.json`.
+3. Team members sign in to the dashboard with GitHub OAuth. Repository access is checked through the GitHub API.
+
+### Phase 1: ingest (every CI run)
+
+1. CI finishes and GitHub sends `workflow_run` (completed). The payload carries metadata only: repository, commit SHA, run ID, conclusion, installation ID.
+2. The API verifies the HMAC signature, inserts the delivery ID under a unique index (duplicates are ignored), enqueues an ingest job and returns 200.
+3. The ingest worker obtains an installation token (cached in Redis), downloads the JUnit artifact and stores one result per test.
+
+### Phase 2: detect suspects (rules first, no ML needed)
+
+A failed test becomes a suspect when any of these hold:
+
+- the same commit also has a pass for that test (a CI retry flipped the result)
+- it passed on the base branch and the changed files cannot plausibly affect it
+- its history shows intermittent failures without matching code changes
+- its error matches a known flaky pattern (timeout, connection reset)
+
+A clean failure right after a relevant code change is treated as a real bug and skipped. Later, a model may rank suspects so the most likely ones are investigated first. The model only prioritizes; it never decides.
+
+### Phase 3: admission gate
+
+Before spending compute, the gate checks, in order:
+
+1. Duplicate: unique index on tenant, repository, commit and test.
+2. Quota: an atomic Redis counter reserves the baseline budget (Lua script) so concurrent workers cannot overspend.
+3. Concurrency: a per-tenant cap on investigations in flight.
+4. Priority: failures on the default branch and higher-risk tests rank higher, and waiting jobs age upward so nothing starves.
+5. Load: if the investigate queue is deeper than a threshold, low-priority suspects are delayed or shed.
+
+A rejected suspect is recorded with a status (for example `skipped_quota`) so the dashboard can explain what happened.
+
+### Phase 4: reproduce
+
+1. A rerun worker takes the investigate job under a lock.
+2. It fetches the commit with the installation token (shallow fetch).
+3. It builds an image from a generated Dockerfile. The cache key is the hash of the lockfile, Node version and base image, so dependencies install once per project state.
+4. A sanity run confirms the test is found and fails the same way.
+5. Reruns happen in stages: a baseline of unchanged runs, then perturbations (lower CPU, delayed timers, shuffled order, parallel load). Later versions use a bandit to pick the next perturbation from past results.
+6. Every run records exit code, duration, whether the container was killed for memory, whether the timeout fired, the failure signature, and a pointer to its log in object storage.
+
+### Phase 5: verdict (statistics, never an LLM)
+
+- Discard runs killed by sandbox limits (out of memory, timeout). They are infrastructure noise.
+- Keep failures whose normalized signature matches the original failure (strip file paths, line numbers, timestamps and IDs before comparing).
+- Some pass and some fail: **flaky**, reported with the failure rate f/N and a Wilson 95% confidence interval.
+- All fail: **not flaky**, probably a real regression. Confirm by running the parent commit.
+- None fail: **not reproduced**. With zero failures in N runs, the 95% upper bound on the true failure rate is roughly 3/N, so rare flakes can hide. The report says this plainly.
+- Test not found or command broken: **cannot_run**, which is never counted as "not flaky".
+
+### Phase 6: find the cause
+
+- Compare failure rates across perturbations using Fisher's exact test, since counts are small.
+- Features for the classifier: failure rate per condition, error type, and simple static signals in the test (uses timers, randomness, current time, shared globals).
+- Start with transparent rules; later train a small gradient boosting model on planted and real flaky tests.
+- Confirm by experiment: force the suspected condition for additional runs. If the failure rate jumps significantly the cause is **confirmed**, otherwise **suspected**. If nothing stands out, the category is **unclear**.
+
+### Phase 7: explain and report
+
+- A template per cause category fills in the real numbers and the usual fix. This always works with no external service.
+- Optionally, an LLM rewrites or enriches the explanation (see section 9).
+- The report becomes a GitHub issue. An existing open issue for the same test is updated instead of duplicated, found by a hidden marker in the issue body and by the stored issue number. A short PR comment says the failure looks flaky and unrelated to the change.
+- The dashboard is updated through Redis pub/sub and server-sent events.
+
+### Phase 8: maintenance (scheduled)
+
+- Reconciliation: poll GitHub for recent runs and ingest any that webhooks missed.
+- Nightly re-scoring and cleanup of old logs, images and expired records.
+
+## 5. Data model
+
+All collections include `tenantId` and timestamps. Indexes are listed because several provide idempotency.
+
+| Collection | Key fields | Indexes |
+| --- | --- | --- |
+| `tenants` | `githubAccountId`, `plan`, quota settings | unique `githubAccountId` |
+| `installations` | `installationId`, `tenantId`, `repos`, `suspendedAt` | unique `installationId` |
+| `repos` | `tenantId`, `fullName`, parsed config, `defaultBranch` | unique `fullName` |
+| `webhookDeliveries` | `deliveryId`, `event`, `status` | unique `deliveryId`, TTL 30 days |
+| `workflowRuns` | `repoId`, `runId`, `attempt`, `headSha`, `branch`, `conclusion` | unique `repoId`, `runId`, `attempt` |
+| `testResults` | `repoId`, `runId`, `testId`, `status`, `durationMs`, `failureSignature` | `repoId`, `testId`, `timestamp` |
+| `investigations` | `repoId`, `commitSha`, `testId`, `status`, budget used, `verdict` | unique `tenantId`, `repoId`, `commitSha`, `testId` |
+| `reruns` | `investigationId`, `perturbation`, `exitCode`, `oomKilled`, `timedOut`, `logKey` | `investigationId` |
+| `reports` | `investigationId`, `source` (template or llm), `causeCategory`, `confidence`, `issueNumber`, prompt and model versions | unique `investigationId` |
+| `users` | `githubUserId`, repository access cache | unique `githubUserId` |
+
+`testId` is a stable hash of file path plus full test name. `testResults` is the table that grows fastest and is the first candidate to move to ClickHouse.
+
+### Investigation states
+
+`queued -> cloning -> building -> baseline -> perturbing -> analyzing -> explaining -> reported`
+
+Terminal states: `not_reproduced`, `not_flaky`, `skipped_quota`, `cannot_run`, `failed`.
+
+Each stage stores its result before the next starts, so a retry repeats one stage, not the whole investigation.
+
+## 6. Queues
+
+| Queue | Job payload | Notes |
+| --- | --- | --- |
+| `ingest` | delivery ID, repository, run ID, installation ID | Fast jobs, high concurrency |
+| `investigate` | investigation ID | Heavy jobs, low concurrency per machine, priority set by the gate |
+| `explain` | investigation ID | Light jobs, rate limited by provider |
+
+- Payloads carry identifiers only. Workers load everything else from the data stores.
+- Job IDs are deterministic hashes, so a duplicate add is ignored (a second line of defence behind the database unique index).
+- Retries use exponential backoff. Jobs that exhaust retries stay in the failed set for inspection and trigger an alert.
+- Separate queues give separate scaling and failure domains: a stuck rerun never delays webhook ingestion.
+
+## 7. Caching
+
+| What | Where | Lifetime | Source of truth |
+| --- | --- | --- | --- |
+| GitHub installation tokens | Cache Redis | about 1 hour, refreshed early | GitHub |
+| Webhook dedupe and "recently investigated" keys | Cache Redis | minutes to hours | MongoDB unique indexes |
+| Quota counters and provider-exhausted flags | Cache Redis (persisted) | until the window resets | Recomputed from run records by a reconciliation job |
+| LLM answers | Cache Redis | long, keyed by evidence hash plus prompt version plus model | Regenerated on demand |
+| Dashboard query results | Cache Redis | 30 to 60 seconds | MongoDB |
+| Dashboard static files | CDN and browser | long, versioned file names | Build output |
+| Docker image layers | Registry or local layer cache | until pruned (least recently used) | Dockerfile and lockfile |
+
+Rule: caches hold only data that can be rebuilt, and MongoDB is the source of truth. If the cache is wiped the system slows down but loses nothing. Queue state lives on a separate Redis instance configured not to evict keys, because evicting queue data would lose jobs.
+
+## 8. Sandboxing
+
+Reruns execute untrusted code. A sandbox here is a normal process restricted by the kernel, not a virtual machine. Four mechanisms are combined:
+
+| Control | Setting |
+| --- | --- |
+| Visibility (namespaces) | default isolated process, hostname and filesystem view |
+| Resources (cgroups) | memory and CPU caps, process limit, hard timeout |
+| Network | disabled while the test runs |
+| Privileges | non-root user, all capabilities dropped, no new privileges, read-only root filesystem with a small tmpfs for temp files |
+
+Additional rules:
+
+- The build step needs the network to install dependencies and can run install scripts, so it is treated as untrusted too: resource limits, no secrets, time limit.
+- The GitHub token is never mounted into a container and is removed from the git remote after fetching.
+- Runs killed by the sandbox are recorded as infrastructure events, not test failures.
+- Known limit: containers share the host kernel, so a kernel bug could allow escape. For stronger multi-tenant isolation, add gVisor or Firecracker microVMs. Giving a worker access to the Docker socket is effectively root on that host, so workers run on dedicated machines.
+
+## 9. Explanation and the LLM
+
+The product works without an LLM. Explanations are produced in layers:
+
+1. **Template report** built from statistics and the classifier output. Always available.
+2. **Optional LLM polish** through one `explain(evidence)` function in the analysis service.
+
+### Evidence package
+
+Sent to the model instead of the repository: the test source, the deduplicated stack trace, a table of failure rates per condition, a trimmed failing-versus-passing log diff, about 30 lines of code around the failing line, environment details, and the confidence label. Every item has an ID (for example `E1`). Secrets are redacted before anything leaves the system, and the package is trimmed to a token budget.
+
+### Gateway behaviour
+
+```
+explain job -> cache lookup (evidence hash) -> router (skips exhausted providers)
+  -> provider chain via LangChain (structured output) -> validate -> save
+  on failure at any step -> next provider -> finally the template report
+```
+
+- **Provider order** is configuration, not code. Free-tier limits change often, so check each provider's own page before relying on a number.
+- **Exhaustion handling:** a 402 or 429 marks the provider exhausted until its reset time in Redis, so every worker skips it. Timeouts and invalid output also move to the next provider. A circuit breaker stops calling a repeatedly failing provider for a cooldown.
+- **Validation:** the answer must match a Pydantic schema, cite only evidence IDs that were actually sent, and claim confidence no higher than the statistics allow. One retry with the validation error, then the next provider, then the template.
+- **Cost control:** call only for confirmed flaky tests, cache by evidence hash, trim evidence, and cap tokens per tenant per day.
+- **Privacy:** some free tiers may use prompts for training. Evidence from private repositories must not go to such providers. Use a local model, a paid provider under suitable terms, or the template report. This is controlled by a setting that defaults to the safe choice.
+- **Development:** a local model through Ollama gives unlimited calls while building. It is not part of the cloud deployment.
+
+## 10. Reliability and failure modes
+
+| Failure | Behaviour |
+| --- | --- |
+| Webhook delivered twice or out of order | Unique delivery ID; no assumption about ordering |
+| Webhook missed while the server is down | GitHub redelivery plus the reconciliation poll |
+| Report artifact missing | Run marked "no report" and a setup warning shown on the dashboard |
+| Worker dies mid-job | Lock expires, BullMQ retries, processing resumes from the stored stage |
+| Test hangs or exhausts memory | Timeout and caps; the run is excluded from statistics |
+| One tenant floods the queue | Per-tenant quota, concurrency cap, priority aging |
+| Cache Redis wiped | Slower, but nothing lost; counters rebuilt by reconciliation |
+| Queue Redis restarts | Append-only persistence restores jobs |
+| LLM or analysis service down | Verdict and template report still post; explanation retried later |
+| GitHub API errors or rate limits | Reporting step retries independently of the investigation; per-installation backoff |
+| Test cannot be reproduced | Reported as such, with the 3/N caveat |
+
+Operational basics: health endpoints on every service, restart policies, graceful shutdown that finishes or releases the current job, and an external uptime monitor.
+
+## 11. Scalability and what breaks at 10x
+
+| Area | Today | Next step |
+| --- | --- | --- |
+| API | Single stateless instance | Several instances behind a load balancer |
+| Workers | One machine, concurrency per worker type | Scale rerun workers on queue depth across machines |
+| `testResults` growth | MongoDB | Move to ClickHouse with partitioning by tenant and time |
+| Redis | One instance per role | Managed or clustered Redis, separate persistence settings |
+| Image storage | Local layer cache | Shared registry so all workers reuse images |
+| GitHub rate limits | Per-installation backoff | Conditional requests, webhook-first design, spread polling |
+| Isolation | Hardened Docker | gVisor or Firecracker for stronger tenant isolation |
+| Fairness | Quotas, caps and priority aging | Per-tenant queues with round-robin scheduling |
+
+Open-source BullMQ serves jobs first in, first out within a priority level, so fairness comes from the admission gate rather than from the queue.
+
+## 12. Security
+
+- Verify the HMAC signature on every webhook before doing anything.
+- Request minimum GitHub App permissions: read metadata, read contents, read actions, write issues, write pull requests.
+- Keep the private key, webhook secret and API keys in a secrets manager or environment, never in the repository.
+- Installation tokens are short-lived and cached only in Redis.
+- Dashboard authorization: a user sees a repository only if GitHub says they can access it, checked server-side on every request.
+- Redact secrets from logs before storing or sending them to any model.
+- Validate all input (Zod on the API), escape output on the dashboard, and rate limit public endpoints.
+
+## 13. Observability
+
+- Structured JSON logs, with the investigation ID and delivery ID on every line.
+- Metrics (Prometheus): webhook latency, queue depth per queue, job duration and failures, investigations by outcome, rerun counts, provider error and fallback rates, cache hit rates.
+- Dashboards in Grafana and alerts on queue depth, failed jobs and error rate.
+- Each report stores which source produced it (template or LLM), the model and the prompt version.
+
+## 14. Deployment
+
+- **Local:** `docker compose up -d` for infrastructure; apps run from source.
+- **First deployment:** a single cloud server running everything with Docker Compose, restart policies, health checks and an uptime monitor. Rerun workers need Docker access and real CPU, so size the machine for them. Free hosting tiers with small memory and sleep behaviour are not suitable for workers or a local model.
+- **Next step:** separate machines for API and workers, managed databases, a shared image registry.
+- **CI/CD for this repository:** GitHub Actions runs checks for each app as it is added.
+
+## 15. Evaluation
+
+Claims in the README must come from measurements:
+
+1. **Ground truth set:** the demo repository holds tests with known, planted causes (timing, unawaited promise, shared state, order dependence, randomness, race). Measure how often the verdict and cause category are correct.
+2. **Real flaky tests:** fork open-source projects with documented flaky tests and measure how many are reproduced and how many reruns that takes, compared with blind retrying.
+3. **Perturbation value:** compare failure counts with and without perturbations.
+4. **Explanation quality:** score template and LLM explanations against the known causes; use the same set to pick the cheapest model that is good enough.
+5. **Load:** measure webhook p99 latency and investigation throughput at increasing concurrency, and the behaviour when a worker is killed.
+
+## 16. Decisions
+
+| Decision | Choice | Reason |
+| --- | --- | --- |
+| Verdict method | Statistics from reruns | Deterministic, testable, free; an LLM cannot be trusted to decide |
+| LLM role | Optional polish | Keeps the product working when providers rate-limit or fail |
+| Core database | MongoDB | Flexible documents, unique and TTL indexes; relational data would also fit Postgres, a trade-off to revisit |
+| Run history | MongoDB first, ClickHouse later | Avoids extra infrastructure until volume justifies it |
+| Queue | BullMQ on Redis | Retries, backoff, priorities and delays built in, native to Node |
+| Languages | Node for API and workers, Python for analysis | Right tool for each: async I/O and Docker control in Node, ML libraries in Python |
+| Two Redis instances | Queue (no eviction) and cache (LRU) | Different eviction needs; losing queue keys loses jobs |
+| First target | Jest projects | Common, async-race-prone, JUnit output available |
