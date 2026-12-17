@@ -1,6 +1,6 @@
 # Reruno
 
-Detect flaky tests in GitHub repositories, reproduce them in sandboxed containers, and explain why they fail.
+Collect GitHub CI history and flag possible flaky-test suspects with inexpensive, explainable rules. Controlled reruns and ML classification are future stages.
 
 > **Status:** in development. Progress is tracked in [ROADMAP.md](ROADMAP.md) and the full design is in [ARCHITECTURE.md](ARCHITECTURE.md). "FlakeHunter" is a working name.
 
@@ -41,7 +41,7 @@ GitHub does not generate JUnit XML automatically. A repository's workflow must r
 
 The API verifies `X-Hub-Signature-256` against the exact raw request body and accepts completed `workflow_run` events only. It normalizes the installation ID, repository, run ID, commit SHA, and conclusion, enqueues the metadata in BullMQ using the GitHub delivery ID as the job ID, and responds `200` after enqueueing. Queue retries use exponential backoff; completed jobs are retained for up to 30 days, subject to a 100,000-job retention cap, to deduplicate redeliveries.
 
-The ingest worker creates a short-lived RS256 GitHub App JWT, exchanges it for an installation token, and caches the token in Redis until shortly before expiry. It downloads workflow artifacts, scans ZIP entries without extracting them to disk, parses JUnit test cases, and stores run metadata, test summaries, individual test outcomes, and the original XML in PostgreSQL. The CI reports tab shows those summaries and offers the original XML as a direct download. Large archives/XML files are skipped at configured safety limits.
+The ingest worker creates a short-lived RS256 GitHub App JWT, exchanges it for an installation token, and caches the token in Redis until shortly before expiry. It downloads workflow artifacts, scans ZIP entries without extracting them to disk, parses JUnit test cases, and stores run metadata, test summaries, individual test outcomes, and the original XML in PostgreSQL. A cheap rule-based pre-screen checks up to 20 observations per test and stores explainable suspect evidence; it does not call an ML model or confirm a test as flaky. Test-order and parallel/sequential signals remain unavailable until controlled reruns record those conditions. The CI reports tab shows summaries, suspect evidence, and XML downloads. Large archives/XML files are skipped at configured safety limits.
 
 The included GitHub Actions workflow runs tests, emits/uploads JUnit XML, and builds the dashboard on pushes to `main` and pull requests. Redis and PostgreSQL services run the queue and storage integration tests. Production runs the API and worker as separate processes (`npm start` and `npm run start:worker`) and requires Redis and PostgreSQL; use a private, non-evicting Redis instance for queue/session state and a separate cache Redis where available.
 
@@ -56,18 +56,17 @@ npm run build
 
 `npm test` skips the PostgreSQL and Redis integration tests unless `DATABASE_URL` and `REDIS_URL` point to running services. CI starts both services and runs `npm run test:ci`, which uses Node's JUnit reporter and writes `test-results/junit.xml`.
 
-With both services available, `server/ingest-e2e.integration.test.mjs` exercises the signed webhook through BullMQ, the ingest worker, JUnit parsing, PostgreSQL persistence, and XML retrieval. It uses real Redis and PostgreSQL while mocking GitHub's API; testing a real delivery additionally requires a configured GitHub App and public HTTPS webhook URL.
+With both services available, `server/ingest-e2e.integration.test.mjs` exercises signed webhook attempts through BullMQ, the ingest worker, JUnit parsing, the rule-based suspect detector, PostgreSQL persistence, and XML retrieval. It uses real Redis and PostgreSQL while mocking GitHub's API. `worker/suspect-detector.test.mjs` covers the deterministic thresholds and evidence signals; a real GitHub delivery additionally requires a configured GitHub App and public HTTPS webhook URL.
 
 ## What it does
 
 FlakeHunter is a GitHub App. After it is installed on a repository, it:
 
 1. Watches CI runs and records every test result.
-2. Flags suspicious failures (for example, a test that failed and then passed on the same commit).
-3. Reruns the suspect many times in restricted Docker containers, varying CPU limits, timer delays and test order.
-4. Decides from the statistics whether the test is flaky, not flaky, or could not be reproduced.
-5. Names the likely cause and posts a report to a GitHub issue, with the failure rate and a command to reproduce it.
-6. Shows trends and investigations on a dashboard.
+2. Uses a cheap historical pre-screen to flag likely suspects and store the evidence.
+3. Planned: send candidates to a future ML classifier and controlled rerun worker.
+4. Planned: confirm the verdict from reruns and report the likely cause.
+5. Shows CI reports and current suspect evidence on the dashboard.
 
 The verdict never depends on an LLM. An LLM is optional polish for the written explanation.
 
@@ -81,9 +80,9 @@ A flaky test passes and fails on the same code. CI usually retries it and moves 
 CI finishes -> GitHub webhook (metadata only) -> API verifies and queues
   -> ingest worker exchanges an App JWT for a cached installation token
   -> download artifacts -> parse JUnit XML -> persist run and test cases in PostgreSQL
-  -> planned: rules flag suspects -> admission gate checks quota, duplicates, load
-  -> rerun worker clones the commit, builds an image, runs N sandboxed reruns
-  -> statistics give the verdict -> classifier names the cause
+  -> inexpensive historical rules persist suspected tests and evidence
+  -> planned: ML ranking -> admission gate -> sandboxed reruns
+  -> rerun statistics confirm or reject flakiness
   -> report posted as a GitHub issue and shown on the dashboard
 ```
 

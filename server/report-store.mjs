@@ -190,6 +190,7 @@ export function createReportStore(pool) {
           ],
         );
         const workflowRunId = result.rows[0].id;
+        await client.query("DELETE FROM test_suspect_detections WHERE workflow_run_id = $1", [workflowRunId]);
         await client.query("DELETE FROM junit_reports WHERE workflow_run_id = $1", [workflowRunId]);
 
         for (const report of reports) {
@@ -234,6 +235,151 @@ export function createReportStore(pool) {
       }
     },
 
+    async getTestHistoryForRun(workflowRunId, historyLimit = 20) {
+      const safeLimit = Number.isSafeInteger(historyLimit) && historyLimit > 0
+        ? Math.min(historyLimit, 100)
+        : 20;
+      const result = await pool.query(
+        `WITH current_run AS (
+          SELECT installation_id, repository_id
+          FROM workflow_runs
+          WHERE id = $1
+        ),
+        candidate_tests AS (
+          SELECT DISTINCT cases.suite_name, cases.class_name, cases.test_name
+          FROM junit_reports AS reports
+          JOIN junit_test_cases AS cases ON cases.report_id = reports.id
+          WHERE reports.workflow_run_id = $1
+        ),
+        observations AS (
+          SELECT
+            runs.id AS workflow_run_row_id,
+            runs.github_run_id::text AS "runId",
+            runs.run_attempt AS "runAttempt",
+            runs.commit_sha AS "commitSha",
+            runs.completed_at AS "completedAt",
+            cases.suite_name AS "suiteName",
+            cases.class_name AS "className",
+            cases.test_name AS "testName",
+            CASE
+              WHEN bool_or(cases.status = 'failed') AND bool_or(cases.status = 'passed') THEN 'mixed'
+              WHEN bool_or(cases.status = 'failed') THEN 'failed'
+              WHEN bool_or(cases.status = 'skipped') THEN 'skipped'
+              ELSE 'passed'
+            END AS status,
+            bool_or(cases.status = 'failed') AS "hasFailed",
+            bool_or(cases.status = 'passed') AS "hasPassed",
+            bool_or(cases.status = 'skipped') AS "hasSkipped",
+            avg(cases.duration_ms)::double precision AS "durationMs",
+            coalesce(
+              jsonb_agg(DISTINCT jsonb_build_object(
+                'type', cases.failure_type,
+                'message', cases.failure_message,
+                'details', cases.failure_details
+              )) FILTER (WHERE cases.status = 'failed'),
+              '[]'::jsonb
+            ) AS "failureSamples"
+          FROM current_run AS current
+          JOIN workflow_runs AS runs
+            ON runs.installation_id = current.installation_id
+            AND runs.repository_id = current.repository_id
+          JOIN junit_reports AS reports ON reports.workflow_run_id = runs.id
+          JOIN junit_test_cases AS cases ON cases.report_id = reports.id
+          JOIN candidate_tests AS candidates
+            ON candidates.suite_name IS NOT DISTINCT FROM cases.suite_name
+            AND candidates.class_name IS NOT DISTINCT FROM cases.class_name
+            AND candidates.test_name = cases.test_name
+          GROUP BY
+            runs.id, runs.github_run_id, runs.run_attempt, runs.commit_sha, runs.completed_at,
+            cases.suite_name, cases.class_name, cases.test_name
+        ),
+        ranked_observations AS (
+          SELECT *,
+            row_number() OVER (
+              PARTITION BY "suiteName", "className", "testName"
+              ORDER BY "completedAt" DESC NULLS LAST, "runAttempt" DESC, workflow_run_row_id DESC
+            ) AS history_rank
+          FROM observations
+        )
+        SELECT
+          "runId", "runAttempt", "commitSha", "completedAt", "suiteName", "className",
+          "testName", status, "hasFailed", "hasPassed", "hasSkipped", "durationMs", "failureSamples"
+        FROM ranked_observations
+        WHERE history_rank <= $2
+        ORDER BY "suiteName", "className", "testName", "completedAt" DESC NULLS LAST,
+          "runAttempt" DESC, workflow_run_row_id DESC`,
+        [workflowRunId, safeLimit],
+      );
+      return result.rows;
+    },
+
+    async saveSuspectDetections(workflowRunId, detections) {
+      if (!Array.isArray(detections)) {
+        throw new Error("Suspect detections must be an array.");
+      }
+      const suspects = detections.filter((detection) => detection.suspected);
+      const client = await pool.connect();
+      let transactionStarted = false;
+      try {
+        await client.query("BEGIN");
+        transactionStarted = true;
+        await client.query("DELETE FROM test_suspect_detections WHERE workflow_run_id = $1", [workflowRunId]);
+
+        const batchSize = 500;
+        for (let offset = 0; offset < suspects.length; offset += batchSize) {
+          const batch = suspects.slice(offset, offset + batchSize);
+          const values = [];
+          const rows = batch.map((detection, rowIndex) => {
+            const rowValues = [
+              workflowRunId,
+              detection.testKey,
+              detection.suiteName,
+              detection.className,
+              detection.testName,
+              detection.score,
+              detection.observationCount,
+              JSON.stringify(detection.evidence),
+            ];
+            const placeholders = rowValues.map((value, columnIndex) => {
+              values.push(value);
+              return `$${rowIndex * rowValues.length + columnIndex + 1}`;
+            });
+            return `(${placeholders.join(", ")})`;
+          });
+          await client.query(
+            `INSERT INTO test_suspect_detections (
+              workflow_run_id, test_key, suite_name, class_name, test_name,
+              score, observation_count, evidence
+            ) VALUES ${rows.join(", ")}
+            ON CONFLICT (workflow_run_id, test_key) DO UPDATE SET
+              suite_name = EXCLUDED.suite_name,
+              class_name = EXCLUDED.class_name,
+              test_name = EXCLUDED.test_name,
+              score = EXCLUDED.score,
+              observation_count = EXCLUDED.observation_count,
+              evidence = EXCLUDED.evidence,
+              analyzed_at = now()`,
+            values,
+          );
+        }
+
+        await client.query("COMMIT");
+        transactionStarted = false;
+        return suspects.length;
+      } catch (error) {
+        if (transactionStarted) {
+          try {
+            await client.query("ROLLBACK");
+          } catch (rollbackError) {
+            error.rollbackError = rollbackError;
+          }
+        }
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+
     async listWorkflowReports({ repositoryFullName, installationIds, limit = 20 }) {
       if (!installationIds.length) return [];
       const result = await pool.query(
@@ -257,6 +403,22 @@ export function createReportStore(pool) {
           wr.tests_errors AS "testsErrors",
           wr.tests_duration_ms AS "testsDurationMs",
           wr.report_status AS "reportStatus",
+          COALESCE(
+            (
+              SELECT jsonb_agg(jsonb_build_object(
+                'testKey', suspects.test_key,
+                'suiteName', suspects.suite_name,
+                'className', suspects.class_name,
+                'testName', suspects.test_name,
+                'score', suspects.score,
+                'observationCount', suspects.observation_count,
+                'evidence', suspects.evidence
+              ) ORDER BY suspects.score DESC, suspects.test_name)
+              FROM test_suspect_detections AS suspects
+              WHERE suspects.workflow_run_id = wr.id
+            ),
+            '[]'::jsonb
+          ) AS "suspectedTests",
           COALESCE(
             jsonb_agg(jsonb_build_object(
               'id', jr.id::text,

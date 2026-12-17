@@ -58,6 +58,18 @@ type JunitReport = {
   failedTestNames: string[];
 };
 
+type SuspectedTest = {
+  testKey: string;
+  suiteName: string | null;
+  className: string | null;
+  testName: string;
+  score: number;
+  observationCount: number;
+  evidence: {
+    signals: Array<{ code: string; factors?: string[] }>;
+  };
+};
+
 type StoredWorkflowRun = {
   runId: string;
   workflowName: string | null;
@@ -79,6 +91,7 @@ type StoredWorkflowRun = {
   testsDurationMs: string | null;
   reportStatus: "available" | "missing" | "invalid";
   reports: JunitReport[];
+  suspectedTests?: SuspectedTest[];
 };
 
 type ApiError = Error & { status?: number };
@@ -433,7 +446,7 @@ function Overview({ user, appSlug, repositories, loading, error, refresh, setToa
     <div className="page-heading"><div><div className="date-line">GITHUB WORKSPACE <span className="heading-dot" /> LIVE INSTALLATION</div><h1>Welcome, <span>{user.name || user.login}</span></h1><p>Repositories selected for the Reruno GitHub App.</p></div><div className="heading-actions"><button className="outline-button" onClick={() => void refresh()}><Icon name="refresh" size={15} /> Refresh</button>{repositories.length ? <a className="primary-button" href="https://github.com/settings/installations" target="_blank" rel="noreferrer"><Icon name="github" size={16} /> Manage installations</a> : <a className="primary-button" href={installUrl}><Icon name="github" size={16} /> Install Reruno</a>}</div></div>
     <div className="metrics-grid live-metrics">
       <LiveMetric title="Connected repositories" value={loading ? "…" : String(repositories.length)} note="From your GitHub App installations" icon="repo" tone="violet" />
-      <LiveMetric title="Flaky tests detected" value="—" note="Available when CI analysis is connected" icon="pulse" tone="mint" />
+      <LiveMetric title="Rule-based suspects" value="—" note="Candidate evidence appears in CI reports" icon="pulse" tone="mint" />
       <LiveMetric title="Tests fixed" value="—" note="Available when CI analysis is connected" icon="check" tone="blue" />
       <LiveMetric title="Investigation quota" value="—" note="Quota tracking is not configured yet" icon="clock" tone="violet" />
     </div>
@@ -441,14 +454,14 @@ function Overview({ user, appSlug, repositories, loading, error, refresh, setToa
       <section className="panel activity-panel live-setup-panel"><div className="panel-heading"><div><h2>Live integration status</h2><p>GitHub connection and analysis readiness</p></div><span className="status-badge passed"><i /> Connected</span></div>
         <div className="integration-step"><span className="step-check"><Icon name="check" size={14} /></span><span><strong>GitHub OAuth</strong><small>Signed in as @{user.login}</small></span><span className="step-status">Connected</span></div>
         <div className="integration-step"><span className="step-check"><Icon name="check" size={14} /></span><span><strong>GitHub App installation</strong><small>{repositories.length} selected repositories available</small></span><span className="step-status">Connected</span></div>
-        <div className="integration-step pending"><span className="step-pending">3</span><span><strong>Flaky-test analysis</strong><small>Webhook and JUnit ingestion are active; analysis is the next stage.</small></span><span className="step-pending-label">Next step</span></div>
+        <div className="integration-step pending"><span className="step-pending">3</span><span><strong>Suspect pre-screen</strong><small>Rule-based screening is active; model ranking and reruns are future stages.</small></span><span className="step-pending-label">Active</span></div>
       </section>
       <section className="panel repo-panel"><div className="panel-heading"><div><h2>Installed repositories</h2><p>{repositories.length} available to Reruno</p></div><button className="text-button" onClick={() => setTab("Repositories")}>View all <Icon name="external" size={14} /></button></div>
         {loading ? <LoadingInline label="Loading your installations…" /> : error ? <ErrorInline message={error} /> : repositories.length ? <div className="repo-list">{repositories.slice(0, 5).map((repo) => <button className="repo-row" key={repo.id} onClick={() => { setTab("Repositories"); setToast(`Opened ${repo.fullName}`); }}><RepoAvatar repo={repo} /><span className="repo-row-info"><strong>{repo.fullName}</strong><small><span className="language-dot" />{repo.language || "Language not detected"} · {repo.private ? "Private" : "Public"}</small></span><Icon name="chevron" size={16} /></button>)}</div> : <EmptyState title="No repositories installed" message="Install Reruno on GitHub and select repositories to see them here." />}
         <a className="connect-repo-button" href="https://github.com/settings/installations" target="_blank" rel="noreferrer">Manage repository selection on GitHub <Icon name="external" size={13} /></a>
       </section>
     </div>
-    <section className="panel recent-panel readiness-panel"><div className="panel-heading"><div><h2>What happens next?</h2><p>CI history is stored; flaky-test detection and reruns are the next product stages.</p></div><span className="readiness-icon"><Icon name="pulse" /></span></div><div className="readiness-content"><span>1</span><p>Configure selected repositories to upload JUnit XML artifacts from each test workflow.</p><span>2</span><p>Build flaky-test analysis and rerun workers on top of the stored CI history.</p><button className="text-button" onClick={() => setToast("See ARCHITECTURE.md for the analysis and rerun design.")}>View architecture <Icon name="external" size={13} /></button></div></section>
+    <section className="panel recent-panel readiness-panel"><div className="panel-heading"><div><h2>What happens next?</h2><p>Rule-based suspect evidence is active; model ranking and reruns are next.</p></div><span className="readiness-icon"><Icon name="pulse" /></span></div><div className="readiness-content"><span>1</span><p>Configure selected repositories to upload JUnit XML artifacts from each test workflow.</p><span>2</span><p>Add model ranking and controlled reruns on top of the stored suspect evidence.</p><button className="text-button" onClick={() => setToast("See ARCHITECTURE.md for the analysis and rerun design.")}>View architecture <Icon name="external" size={13} /></button></div></section>
   </>;
 }
 
@@ -463,11 +476,11 @@ function RepositoriesPage({ repos, selectedRepo, onSelect, search, setSearch, ru
     return <div className="repo-detail-page">
       <button className="back-button" onClick={() => onSelect(null)}><Icon name="back" size={15} /> <span>All repositories</span></button>
       <div className="repo-detail-heading"><div className="repo-detail-identity"><RepoAvatar repo={selectedRepo} /><div><div className="repo-owner">{selectedRepo.owner} /</div><h1>{selectedRepo.name}</h1><p>{selectedRepo.private ? "Private" : "Public"} repository · {selectedRepo.language || "Language not detected"}</p></div></div><a className="outline-button" href={selectedRepo.htmlUrl} target="_blank" rel="noreferrer"><Icon name="github" size={16} /> View on GitHub <Icon name="external" size={14} /></a></div>
-      <div className="repo-detail-stats"><div><span>Flaky tests detected</span><strong>—</strong><small>CI analysis is not connected</small></div><div><span>Tests fixed</span><strong>—</strong><small>CI analysis is not connected</small></div><div><span>Default branch</span><strong className="branch-value">{selectedRepo.defaultBranch || "—"}</strong><small>From GitHub repository settings</small></div><div><span>GitHub App</span><strong className="branch-value"><i /> Installed</strong><small>Installation {selectedRepo.installationId}</small></div></div>
+      <div className="repo-detail-stats"><div><span>Rule-based suspects</span><strong>—</strong><small>Evidence appears in CI reports</small></div><div><span>Tests fixed</span><strong>—</strong><small>Rerun workflow is not implemented</small></div><div><span>Default branch</span><strong className="branch-value">{selectedRepo.defaultBranch || "—"}</strong><small>From GitHub repository settings</small></div><div><span>GitHub App</span><strong className="branch-value"><i /> Installed</strong><small>Installation {selectedRepo.installationId}</small></div></div>
       <section className="panel repo-tests-panel"><div className="panel-heading"><div><h2>Recent GitHub Actions runs</h2><p>Live workflow runs from this repository</p></div><button className="outline-button compact" onClick={reloadRuns}><Icon name="refresh" size={15} /> Refresh runs</button></div>
         {runsLoading ? <LoadingInline label="Loading GitHub Actions runs…" /> : runsError ? <ErrorInline message={runsError} /> : <WorkflowTable repo={selectedRepo} runs={runs} artifacts={artifacts} artifactLoading={artifactLoading} artifactErrors={artifactErrors} expandedRuns={expandedRuns} onLoadArtifacts={onLoadArtifacts} onDownload={onDownload} />}
       </section>
-      <div className="success-callout"><span className="success-callout-icon"><Icon name="check" size={17} /></span><span><strong>JUnit report ingestion is active</strong><small>Open CI reports to view stored test summaries and download the original XML. Flaky-test analysis is not implemented yet.</small></span></div>
+      <div className="success-callout"><span className="success-callout-icon"><Icon name="check" size={17} /></span><span><strong>JUnit ingestion and suspect pre-screen are active</strong><small>Open CI reports to view stored test summaries, heuristic candidate evidence, and original XML. Candidates are not confirmed flaky verdicts.</small></span></div>
       <div className="repository-settings-link"><a href={getInstallUrl(selectedRepo)} target="_blank" rel="noreferrer">Change selected repositories on GitHub <Icon name="external" size={13} /></a><button onClick={() => setToast("Repository access is managed from your GitHub App installation settings.")}>About access</button></div>
       {loading && <LoadingInline label="Refreshing installed repositories…" />}
       {repositoriesError && <ErrorInline message={repositoriesError} />}
@@ -495,9 +508,10 @@ function ReportsPage({ repos, selectedRepo, onSelect, runs, runsLoading, runsErr
   repos: Repository[]; selectedRepo: Repository | null; onSelect: (repo: Repository) => void; runs: StoredWorkflowRun[]; runsLoading: boolean; runsError: string; onRefresh: () => void; onDownload: (repo: Repository, run: StoredWorkflowRun, report: JunitReport) => void; setToast: (message: string) => void;
 }) {
   const reportCount = runs.reduce((total, run) => total + run.reports.length, 0);
+  const suspectedCount = runs.reduce((total, run) => total + (run.suspectedTests?.length ?? 0), 0);
   return <>
     <div className="page-heading"><div><div className="date-line">POSTGRESQL <span className="heading-dot" /> JUNIT XML</div><h1>CI reports</h1><p>Review parsed test results and download the original XML report.</p></div><button className="outline-button" onClick={() => setToast("Reports are stored after a completed workflow uploads a valid JUnit XML artifact.")}><Icon name="file" size={16} /> About reports</button></div>
-    <div className="reports-summary"><div className="reports-summary-icon"><Icon name="file" size={20} /></div><div><strong>Processed workflow test reports</strong><p>Run metadata, test outcomes, and original JUnit XML are stored in PostgreSQL.</p></div><div className="reports-summary-total"><b>{reportCount}</b><span>JUnit XML files</span></div></div>
+    <div className="reports-summary"><div className="reports-summary-icon"><Icon name="file" size={20} /></div><div><strong>Processed workflow test reports</strong><p>Run metadata, test outcomes, and original JUnit XML are stored in PostgreSQL.</p></div><div className="reports-summary-total"><b>{suspectedCount}</b><span>suspect detections</span></div><div className="reports-summary-total"><b>{reportCount}</b><span>JUnit XML files</span></div></div>
     {!repos.length ? <section className="panel"><EmptyState title="No repositories installed" message="Install Reruno and select repositories to view their workflow reports." /></section> : <>
       <div className="repo-page-toolbar"><label className="report-repo-picker"><span>Repository</span><select aria-label="Select repository" value={selectedRepo?.fullName ?? ""} onChange={(event) => { const repo = repos.find((item) => item.fullName === event.target.value); if (repo) onSelect(repo); }}>{repos.map((repo) => <option key={repo.id} value={repo.fullName}>{repo.fullName}</option>)}</select></label><span className="repo-total">Latest 20 processed runs</span></div>
       <section className="panel reports-panel"><div className="panel-heading"><div><h2>{selectedRepo?.fullName ?? "Pipeline runs"}</h2><p>JUnit results parsed from uploaded workflow artifacts.</p></div><div className="reports-heading-actions">{selectedRepo && <button className="outline-button compact" onClick={onRefresh}><Icon name="refresh" size={14} /> Refresh</button>}{selectedRepo && <a className="text-button" href={`${selectedRepo.htmlUrl}/actions`} target="_blank" rel="noreferrer">Open Actions <Icon name="external" size={14} /></a>}</div></div>
@@ -514,6 +528,14 @@ function ReportsPage({ repos, selectedRepo, onSelect, runs, runsLoading, runsErr
               <span><strong>{run.testsSkipped ?? "—"}</strong><small>Skipped</small></span>
               <span><strong>{formatDuration(run.durationMs)}</strong><small>Workflow duration</small></span>
             </div>
+            {(run.suspectedTests?.length ?? 0) > 0 && <section className="suspect-findings" aria-label="Rule-based flaky test suspects">
+              <div className="suspect-findings-heading"><strong>Possible flaky-test candidates</strong><small>Cheap pre-screen only; not an ML or confirmed flaky verdict.</small></div>
+              {run.suspectedTests?.map((suspect) => <div className="suspect-finding" key={suspect.testKey}>
+                <span><strong>{suspect.testName}</strong><small>{suspect.evidence.signals.flatMap((signal) => signal.factors ?? [signal.code]).map((factor) => factor.replace(/_/g, " ")).join(" · ")} · {suspect.observationCount} observations</small></span>
+                <b>{suspect.score}/100</b>
+              </div>)}
+              <small className="suspect-limits">Test-order and parallel/sequential effects need controlled reruns and are not scored yet.</small>
+            </section>}
             {run.reports.length ? <div className="junit-report-files">{run.reports.map((report) => <div className="junit-report-file" key={report.id}><span><strong>{report.fileName}</strong><small>{report.testsTotal} tests · {report.testsPassed} passed · {report.testsFailed} failed · {report.testsSkipped} skipped</small>{report.failedTestNames.length > 0 && <details className="junit-failures"><summary>Failed tests ({report.testsFailed})</summary><ul>{report.failedTestNames.map((name, index) => <li key={`${name}:${index}`}>{name}</li>)}</ul>{report.testsFailed > report.failedTestNames.length && <small>Showing the first {report.failedTestNames.length} failed tests.</small>}</details>}</span><button className="outline-button compact" onClick={() => onDownload(selectedRepo, run, report)}><Icon name="download" size={14} /> Download XML</button></div>)}</div> : <div className="junit-report-empty">{run.reportStatus === "invalid" ? "XML artifacts were found, but none contained a valid JUnit report." : "No JUnit XML report was uploaded for this workflow run."}</div>}
           </article>
         ))}</div> : selectedRepo ? <EmptyState title="No processed workflow runs yet" message="Completed runs appear here after the Reruno worker processes their artifacts." /> : null}

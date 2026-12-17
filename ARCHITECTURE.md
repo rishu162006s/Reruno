@@ -86,14 +86,14 @@ The API server and workers are stateless. All state lives in the data stores, wh
 
 ### Phase 2: detect suspects (rules first, no ML needed)
 
-A failed test becomes a suspect when any of these hold:
+After each completed report is stored, the ingest worker evaluates up to the 20 most recent observations for each test, identified by suite, class and test name. This is a cheap deterministic pre-screen; it does not rerun tests or call a model.
 
-- the same commit also has a pass for that test (a CI retry flipped the result)
-- it passed on the base branch and the changed files cannot plausibly affect it
-- its history shows intermittent failures without matching code changes
-- its error matches a known flaky pattern (timeout, connection reset)
+- **Strong signals:** the same commit has both a pass and a failure, or a test failed on one CI attempt and passed on a later retry. Either flags the test immediately.
+- **Supporting signals:** intermittent historical failure rate, repeated recent failures among passing outcomes, failure/pass observations across commits, high execution-time variance (coefficient of variation at least 0.5 over five measured observations), or distinct normalized failure signatures.
+- **Balanced threshold:** absent a strong signal, the detector requires at least five non-skipped observations, mixed pass/fail outcomes, and two independent signal groups. The persisted 0–100 score is a heuristic rank, not a probability.
+- **Not currently measurable:** test-order dependency and parallel-versus-sequential behavior require controlled reruns with recorded order/execution mode. These are stored as insufficient-data factors rather than inferred from JUnit XML.
 
-A clean failure right after a relevant code change is treated as a real bug and skipped. Later, a model may rank suspects so the most likely ones are investigated first. The model only prioritizes; it never decides.
+Suspected test evidence is stored per workflow run in `test_suspect_detections` for a future ML consumer. A candidate is not a confirmed flaky verdict; ML ranking, controlled reruns and final confirmation remain future stages.
 
 ### Phase 3: admission gate
 
@@ -153,6 +153,7 @@ The current ingestion path uses the PostgreSQL schema in `db/schema.sql`:
 | `workflow_runs` | Installation/repository identity, GitHub run/attempt, workflow name, branch, commit SHA, status/conclusion, run duration, aggregate test counts, report status | Unique installation, repository, run and attempt; indexed by repository and completion time |
 | `junit_reports` | Artifact identity, XML entry path, SHA-256, original XML, per-file test counts and duration | Unique workflow run, artifact and file; cascade-delete with run |
 | `junit_test_cases` | Suite/class/name, pass/fail/skipped status, test duration and failure/error details | Indexed by report and status; cascade-delete with report |
+| `test_suspect_detections` | Rule-based suspect score and evidence for a test in a workflow run | Unique workflow run and stable test key; cascade-delete with run |
 
 `workflow_runs` and its report/test-case children are upserted in one transaction. Reprocessing an attempt replaces its prior report rows rather than duplicating counts. PostgreSQL stores the XML so the dashboard can authorize and download the exact ingested report.
 

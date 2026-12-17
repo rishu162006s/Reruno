@@ -78,3 +78,22 @@ CREATE TABLE IF NOT EXISTS junit_test_cases (
 
 CREATE INDEX IF NOT EXISTS junit_test_cases_report_status_idx
   ON junit_test_cases (report_id, status);
+
+CREATE INDEX IF NOT EXISTS junit_test_cases_report_identity_idx
+  ON junit_test_cases (report_id, suite_name, class_name, test_name);
+
+CREATE TABLE IF NOT EXISTS test_suspect_detections (
+  workflow_run_id BIGINT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+  test_key TEXT NOT NULL,
+  suite_name TEXT,
+  class_name TEXT,
+  test_name TEXT NOT NULL,
+  score SMALLINT NOT NULL CHECK (score BETWEEN 0 AND 100),
+  observation_count INTEGER NOT NULL CHECK (observation_count >= 0),
+  evidence JSONB NOT NULL,
+  analyzed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (workflow_run_id, test_key)
+);
+
+CREATE INDEX IF NOT EXISTS test_suspect_detections_run_score_idx
+  ON test_suspect_detections (workflow_run_id, score DESC);

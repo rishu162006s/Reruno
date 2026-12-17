@@ -1,5 +1,6 @@
 import { downloadJunitReports } from "./junit-artifacts.mjs";
 import { getInstallationToken } from "./github-app-auth.mjs";
+import { detectTestSuspects } from "./suspect-detector.mjs";
 
 export function createIngestProcessor({
   appId,
@@ -10,7 +11,10 @@ export function createIngestProcessor({
   apiBase,
   logger = console,
 }) {
-  if (!reportStore || typeof reportStore.saveWorkflowRun !== "function") {
+  if (!reportStore ||
+      typeof reportStore.saveWorkflowRun !== "function" ||
+      typeof reportStore.getTestHistoryForRun !== "function" ||
+      typeof reportStore.saveSuspectDetections !== "function") {
     throw new Error("A PostgreSQL CI report store is required by the ingest worker.");
   }
   return async (job) => {
@@ -30,11 +34,14 @@ export function createIngestProcessor({
       apiBase,
       logger,
     });
-    await reportStore.saveWorkflowRun({
+    const savedRun = await reportStore.saveWorkflowRun({
       metadata,
       reportStatus: junitResult.reportStatus,
       reports: junitResult.reports,
     });
+    const testHistory = await reportStore.getTestHistoryForRun(savedRun.workflowRunId);
+    const detections = detectTestSuspects(testHistory);
+    const suspectedTests = await reportStore.saveSuspectDetections(savedRun.workflowRunId, detections);
     logger.info(JSON.stringify({
       message: "workflow_run_ingested",
       deliveryId: metadata.deliveryId,
@@ -46,6 +53,7 @@ export function createIngestProcessor({
       reportStatus: junitResult.reportStatus,
       artifactsScanned: junitResult.artifactsScanned,
       junitReports: junitResult.reports.length,
+      suspectedTests,
     }));
     return {
       deliveryId: metadata.deliveryId,
@@ -54,6 +62,7 @@ export function createIngestProcessor({
       expiresAt: tokenResult.expiresAt,
       reportStatus: junitResult.reportStatus,
       junitReports: junitResult.reports.length,
+      suspectedTests,
     };
   };
 }

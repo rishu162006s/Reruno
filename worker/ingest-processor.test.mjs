@@ -43,7 +43,10 @@ test("ingest worker downloads, parses, and persists JUnit XML without exposing t
     reportStore: {
       async saveWorkflowRun(workflowRun) {
         savedRuns.push(workflowRun);
+        return { workflowRunId: 1 };
       },
+      async getTestHistoryForRun() { return []; },
+      async saveSuspectDetections() { return 0; },
     },
     fetchImpl: async (input) => {
       const url = new URL(input);
@@ -85,6 +88,7 @@ test("ingest worker downloads, parses, and persists JUnit XML without exposing t
   assert.equal(result.tokenCached, false);
   assert.equal(result.reportStatus, "available");
   assert.equal(result.junitReports, 1);
+  assert.equal(result.suspectedTests, 0);
   assert.equal(JSON.stringify(result).includes("sensitive-installation-token"), false);
   assert.equal(JSON.stringify(logs).includes("sensitive-installation-token"), false);
   assert.equal(savedRuns.length, 1);

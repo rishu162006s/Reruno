@@ -15,24 +15,44 @@ import { createIngestProcessor } from "../worker/ingest-processor.mjs";
 const redisUrl = process.env.REDIS_URL;
 const databaseUrl = process.env.DATABASE_URL;
 
-async function makeJUnitArchive() {
+async function makeJUnitArchive(xmlContent) {
   const zip = new Yazl.ZipFile();
-  zip.addBuffer(Buffer.from(`<testsuites>
-    <testsuite name="integration" tests="3" failures="1" skipped="1">
-      <testcase classname="sample.Suite" name="passes" time="0.02"/>
-      <testcase classname="sample.Suite" name="fails" time="0.1">
-        <failure type="AssertionError" message="expected value">stack trace</failure>
-      </testcase>
-      <testcase classname="sample.Suite" name="skips" time="0">
-        <skipped/>
-      </testcase>
-    </testsuite>
-  </testsuites>`), "reports/junit.xml");
+  zip.addBuffer(Buffer.from(xmlContent), "reports/junit.xml");
   zip.addBuffer(Buffer.from("<coverage/>"), "coverage/coverage.xml");
   zip.end();
   const chunks = [];
   for await (const chunk of zip.outputStream) chunks.push(chunk);
   return Buffer.concat(chunks);
+}
+
+function waitForWorkerResult(worker) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timeout);
+      worker.off("completed", onCompleted);
+      worker.off("failed", onFailed);
+      worker.off("error", onError);
+    };
+    const onCompleted = (job, result) => {
+      cleanup();
+      resolve({ job, result });
+    };
+    const onFailed = (_job, error) => {
+      cleanup();
+      reject(error);
+    };
+    const onError = (error) => {
+      cleanup();
+      reject(error);
+    };
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error("Timed out waiting for the ingest worker."));
+    }, 20_000);
+    worker.once("completed", onCompleted);
+    worker.once("failed", onFailed);
+    worker.once("error", onError);
+  });
 }
 
 function jsonResponse(body, status = 200) {
@@ -42,7 +62,7 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-test("completed workflow webhook is queued, ingested, and persisted with downloadable JUnit XML", {
+test("completed workflow attempts are screened for suspects and persisted with downloadable JUnit XML", {
   skip: !redisUrl || !databaseUrl,
   timeout: 45_000,
 }, async () => {
@@ -53,7 +73,6 @@ test("completed workflow webhook is queued, ingested, and persisted with downloa
   const runId = idBase + 2;
   const appId = "987654321";
   const repositoryFullName = `reruno-e2e-${uniqueId}/fixture`;
-  const deliveryId = `ingest-e2e-${uniqueId}`;
   const webhookSecret = "test-webhook-secret";
   const installationToken = `test-installation-token-${uniqueId}`;
   const queueName = `reruno-ingest-e2e-${process.pid}-${uniqueId}`;
@@ -63,18 +82,19 @@ test("completed workflow webhook is queued, ingested, and persisted with downloa
     privateKeyEncoding: { type: "pkcs8", format: "pem" },
     publicKeyEncoding: { type: "spki", format: "pem" },
   });
-  const archive = await makeJUnitArchive();
-  const xmlContent = `<testsuites>
-    <testsuite name="integration" tests="3" failures="1" skipped="1">
-      <testcase classname="sample.Suite" name="passes" time="0.02"/>
-      <testcase classname="sample.Suite" name="fails" time="0.1">
-        <failure type="AssertionError" message="expected value">stack trace</failure>
-      </testcase>
-      <testcase classname="sample.Suite" name="skips" time="0">
-        <skipped/>
-      </testcase>
-    </testsuite>
-  </testsuites>`;
+  const failedXml = `<testsuite name="integration">
+    <testcase classname="sample.Suite" name="intermittent test" time="0.1">
+      <failure type="AssertionError" message="expected value">stack trace</failure>
+    </testcase>
+  </testsuite>`;
+  const passedXml = `<testsuite name="integration">
+    <testcase classname="sample.Suite" name="intermittent test" time="0.1"/>
+  </testsuite>`;
+  const archives = new Map([
+    [1, await makeJUnitArchive(failedXml)],
+    [2, await makeJUnitArchive(passedXml)],
+  ]);
+  let activeAttempt = 1;
   const apiRequests = [];
   const fetchImpl = async (input, options = {}) => {
     const url = new URL(input);
@@ -93,15 +113,15 @@ test("completed workflow webhook is queued, ingested, and persisted with downloa
     if (url.pathname === `/repos/${repositoryFullName.split("/")[0]}/fixture/actions/runs/${runId}/artifacts`) {
       return jsonResponse({
         artifacts: [{
-          id: idBase + 3,
+          id: idBase + 3 + activeAttempt,
           name: "junit-report",
-          size_in_bytes: archive.length,
+          size_in_bytes: archives.get(activeAttempt).length,
           expired: false,
         }],
       });
     }
-    if (url.pathname === `/repos/${repositoryFullName.split("/")[0]}/fixture/actions/artifacts/${idBase + 3}/zip`) {
-      return new Response(archive, {
+    if (url.pathname === `/repos/${repositoryFullName.split("/")[0]}/fixture/actions/artifacts/${idBase + 3 + activeAttempt}/zip`) {
+      return new Response(archives.get(activeAttempt), {
         status: 200,
         headers: { "Content-Type": "application/zip" },
       });
@@ -166,95 +186,93 @@ test("completed workflow webhook is queued, ingested, and persisted with downloa
       concurrency: 1,
     });
 
-    const workerResult = new Promise((resolve, reject) => {
-      worker.once("completed", (job, result) => resolve({ job, result }));
-      worker.once("failed", (_job, error) => reject(error));
-      worker.once("error", reject);
-    });
     await worker.waitUntilReady();
 
-    const startedAt = new Date(Date.now() - 60_000).toISOString();
-    const completedAt = new Date().toISOString();
-    const payload = {
-      action: "completed",
-      installation: { id: installationId },
-      repository: {
-        id: repositoryId,
-        name: "fixture",
-        full_name: repositoryFullName,
-        private: true,
-        owner: { login: repositoryFullName.split("/")[0] },
-      },
-      workflow_run: {
-        id: runId,
-        workflow_id: runId + 1,
-        name: "CI integration",
-        run_number: 1,
-        run_attempt: 1,
-        event: "push",
-        status: "completed",
-        conclusion: "failure",
-        head_branch: "e2e-test",
-        head_sha: "b".repeat(40),
-        html_url: `https://github.com/${repositoryFullName}/actions/runs/${runId}`,
-        created_at: startedAt,
-        updated_at: completedAt,
-      },
-    };
-    const rawBody = JSON.stringify(payload);
-    const signature = `sha256=${crypto.createHmac("sha256", webhookSecret).update(rawBody).digest("hex")}`;
-    const sendWebhook = () => supertest(app)
-      .post("/api/github/webhook")
-      .set("Content-Type", "application/json")
-      .set("X-GitHub-Event", "workflow_run")
-      .set("X-GitHub-Delivery", deliveryId)
-      .set("X-Hub-Signature-256", signature)
-      .send(rawBody)
-      .expect(200);
-
-    const webhookResponse = await sendWebhook();
-    assert.deepEqual(webhookResponse.body, { accepted: true, deliveryId });
-
-    let timeout;
-    let completed;
-    try {
-      completed = await Promise.race([
-        workerResult,
-        new Promise((_, reject) => {
-          timeout = setTimeout(() => reject(new Error("Timed out waiting for the ingest worker.")), 20_000);
-        }),
-      ]);
-    } finally {
-      clearTimeout(timeout);
+    async function sendAttempt(attempt, conclusion) {
+      activeAttempt = attempt;
+      const deliveryId = `ingest-e2e-${uniqueId}-${attempt}`;
+      const startedAt = new Date(Date.now() - 60_000).toISOString();
+      const completedAt = new Date(Date.now() + attempt * 1_000).toISOString();
+      const payload = {
+        action: "completed",
+        installation: { id: installationId },
+        repository: {
+          id: repositoryId,
+          name: "fixture",
+          full_name: repositoryFullName,
+          private: true,
+          owner: { login: repositoryFullName.split("/")[0] },
+        },
+        workflow_run: {
+          id: runId,
+          workflow_id: runId + 1,
+          name: "CI integration",
+          run_number: 1,
+          run_attempt: attempt,
+          event: "push",
+          status: "completed",
+          conclusion,
+          head_branch: "e2e-test",
+          head_sha: "b".repeat(40),
+          html_url: `https://github.com/${repositoryFullName}/actions/runs/${runId}`,
+          created_at: startedAt,
+          updated_at: completedAt,
+        },
+      };
+      const rawBody = JSON.stringify(payload);
+      const signature = `sha256=${crypto.createHmac("sha256", webhookSecret).update(rawBody).digest("hex")}`;
+      const completed = waitForWorkerResult(worker);
+      const response = await supertest(app)
+        .post("/api/github/webhook")
+        .set("Content-Type", "application/json")
+        .set("X-GitHub-Event", "workflow_run")
+        .set("X-GitHub-Delivery", deliveryId)
+        .set("X-Hub-Signature-256", signature)
+        .send(rawBody)
+        .expect(200);
+      assert.deepEqual(response.body, { accepted: true, deliveryId });
+      const workerCompletion = await completed;
+      assert.equal(workerCompletion.job.id, deliveryId);
+      assert.equal(workerCompletion.result.reportStatus, "available");
+      assert.equal(workerCompletion.result.junitReports, 1);
+      return workerCompletion.result;
     }
-    assert.equal(completed.job.id, deliveryId);
-    assert.equal(completed.result.reportStatus, "available");
-    assert.equal(completed.result.junitReports, 1);
-    assert.equal(apiRequests.length, 3);
+
+    const firstResult = await sendAttempt(1, "failure");
+    const secondResult = await sendAttempt(2, "success");
+    assert.equal(firstResult.suspectedTests, 0);
+    assert.equal(secondResult.suspectedTests, 1);
+    assert.equal(apiRequests.length, 5);
 
     const runs = await reportStore.listWorkflowReports({
       repositoryFullName,
       installationIds: [installationId],
     });
-    assert.equal(runs.length, 1);
+    assert.equal(runs.length, 2);
     assert.equal(runs[0].runId, String(runId));
     assert.equal(runs[0].workflowName, "CI integration");
     assert.equal(runs[0].branch, "e2e-test");
-    assert.equal(runs[0].conclusion, "failure");
-    assert.equal(runs[0].testsTotal, 3);
+    assert.equal(runs[0].runAttempt, 2);
+    assert.equal(runs[0].conclusion, "success");
+    assert.equal(runs[0].testsTotal, 1);
     assert.equal(runs[0].testsPassed, 1);
-    assert.equal(runs[0].testsFailed, 1);
-    assert.equal(runs[0].testsSkipped, 1);
-    assert.deepEqual(runs[0].reports[0].failedTestNames, ["fails"]);
+    assert.equal(runs[0].testsFailed, 0);
+    assert.equal(runs[0].suspectedTests.length, 1);
+    assert.equal(runs[0].suspectedTests[0].testName, "intermittent test");
+    assert.equal(runs[0].suspectedTests[0].score, 100);
+    assert.deepEqual(
+      runs[0].suspectedTests[0].evidence.signals.map((signal) => signal.code),
+      ["same_commit_pass_fail", "failed_then_passed_rerun"],
+    );
 
     const downloaded = await reportStore.getXmlReport({
       repositoryFullName,
       installationIds: [installationId],
       runId: String(runId),
-      reportId: runs[0].reports[0].id,
+      reportId: runs[1].reports[0].id,
     });
     assert.equal(downloaded.fileName, "reports/junit.xml");
-    assert.equal(downloaded.xmlContent, xmlContent);
+    assert.equal(downloaded.xmlContent, failedXml);
   } finally {
     if (worker) await worker.close();
     await queue.obliterate({ force: true });
