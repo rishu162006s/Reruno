@@ -7,3 +7,8 @@ dist/
 .secrets/
 test-results/
 .tsupgrader/
+/reruno_model_files/*
+!/reruno_model_files/app.py
+!/reruno_model_files/requirements.txt
+!/reruno_model_files/model.json
+/reruno_mode_files/

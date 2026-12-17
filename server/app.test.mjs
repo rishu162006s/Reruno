@@ -30,6 +30,7 @@ const workflowPayload = {
     name: "Reruno",
     full_name: "rishu162006s/Reruno",
     private: true,
+    default_branch: "main",
     owner: { login: "rishu162006s" },
   },
   workflow_run: {
@@ -410,6 +411,7 @@ test("workflow_run webhook verifies HMAC and hands normalized run metadata to th
       fullName: "rishu162006s/Reruno",
       owner: "rishu162006s",
       private: true,
+      defaultBranch: "main",
     },
     run: {
       id: 8001,

@@ -273,6 +273,7 @@ export function createApp({
         fullName: repository.full_name,
         owner: owner.login,
         private: Boolean(repository.private),
+        defaultBranch: typeof repository.default_branch === "string" ? repository.default_branch : null,
       },
       run: {
         id: workflowRun.id,

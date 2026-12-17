@@ -1,10 +1,11 @@
 import "dotenv/config";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { Worker } from "bullmq";
+import { Queue, Worker } from "bullmq";
 import IORedis from "ioredis";
 import pg from "pg";
 import { createClient } from "redis";
+import { buildPacket } from "../server/ml-packet.ts";
 import { createIngestProcessor } from "./ingest-processor.mjs";
 import { createReportStore, initializeReportSchema } from "../server/report-store.mjs";
 
@@ -36,11 +37,14 @@ const tokenCache = createClient({ url: cacheUrl });
 tokenCache.on("error", (error) => console.error("Installation token Redis error:", error.message));
 await tokenCache.connect();
 
+const mlScoreQueue = new Queue("ml-score", { connection: queueConnection });
 const worker = new Worker("ingest", createIngestProcessor({
   appId,
   privateKey,
   redisClient: tokenCache,
   reportStore,
+  mlScoreQueue,
+  packetBuilder: buildPacket,
   apiBase: process.env.GITHUB_API_URL,
 }), {
   connection: queueConnection,
@@ -72,6 +76,7 @@ console.info("Reruno ingest worker is listening on the ingest queue.");
 
 async function shutdown() {
   await worker.close();
+  await mlScoreQueue.close();
   await queueConnection.quit();
   if (tokenCache.isOpen) await tokenCache.quit();
   await databasePool.end();

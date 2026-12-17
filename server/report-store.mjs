@@ -257,6 +257,8 @@ export function createReportStore(pool) {
             runs.github_run_id::text AS "runId",
             runs.run_attempt AS "runAttempt",
             runs.commit_sha AS "commitSha",
+            runs.branch,
+            runs.started_at AS "startedAt",
             runs.completed_at AS "completedAt",
             cases.suite_name AS "suiteName",
             cases.class_name AS "className",
@@ -290,24 +292,28 @@ export function createReportStore(pool) {
             AND candidates.class_name IS NOT DISTINCT FROM cases.class_name
             AND candidates.test_name = cases.test_name
           GROUP BY
-            runs.id, runs.github_run_id, runs.run_attempt, runs.commit_sha, runs.completed_at,
+            runs.id, runs.github_run_id, runs.run_attempt, runs.commit_sha, runs.branch,
+            runs.started_at, runs.completed_at,
             cases.suite_name, cases.class_name, cases.test_name
         ),
         ranked_observations AS (
           SELECT *,
             row_number() OVER (
               PARTITION BY "suiteName", "className", "testName"
-              ORDER BY "completedAt" DESC NULLS LAST, "runAttempt" DESC, workflow_run_row_id DESC
+              ORDER BY "startedAt" DESC NULLS LAST, "completedAt" DESC NULLS LAST,
+                "runAttempt" DESC, workflow_run_row_id DESC
             ) AS history_rank
           FROM observations
         )
         SELECT
-          "runId", "runAttempt", "commitSha", "completedAt", "suiteName", "className",
-          "testName", status, "hasFailed", "hasPassed", "hasSkipped", "durationMs", "failureSamples"
+          workflow_run_row_id AS "workflowRunRowId",
+          "runId", "runAttempt", "commitSha", branch, "startedAt", "completedAt",
+          "suiteName", "className", "testName", status, "hasFailed", "hasPassed",
+          "hasSkipped", "durationMs", "failureSamples"
         FROM ranked_observations
         WHERE history_rank <= $2
-        ORDER BY "suiteName", "className", "testName", "completedAt" DESC NULLS LAST,
-          "runAttempt" DESC, workflow_run_row_id DESC`,
+        ORDER BY "suiteName", "className", "testName", "startedAt" DESC NULLS LAST,
+          "completedAt" DESC NULLS LAST, "runAttempt" DESC, workflow_run_row_id DESC`,
         [workflowRunId, safeLimit],
       );
       return result.rows;
