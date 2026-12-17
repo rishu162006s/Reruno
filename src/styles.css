@@ -447,3 +447,87 @@ tbody tr:last-child td { border-bottom: 0; }
   .report-note button { margin-left: 30px; }
   .toast { right: 12px; bottom: 14px; left: 12px; justify-content: center; }
 }
+
+/* Live GitHub integration */
+.github-avatar { display: block; object-fit: cover; background: #e9e7f2; }
+.workspace-avatar.github-avatar { width: 31px; height: 31px; border-radius: 8px; }
+.profile-avatar.github-avatar, .topbar-avatar.github-avatar { border-radius: 50%; }
+.topbar-avatar.github-avatar { padding: 0; border: 0; }
+.github-button { text-decoration: none; }
+.demo-link { text-decoration: none; }
+.primary-button, .outline-button { text-decoration: none; }
+.install-copy { color: #858496; font-size: 10px; line-height: 1.65; text-align: center; }
+.error-banner { margin-top: 15px; padding: 9px 10px; color: #a64d46; background: #fff1ef; border: 1px solid #f6d8d4; border-radius: 6px; font-size: 10px; line-height: 1.5; }
+.loading-screen { display: flex; min-height: 100vh; align-items: center; justify-content: center; gap: 12px; color: #77768a; background: #fbfbfe; font-size: 12px; }
+.loading-screen .brand { position: absolute; top: 24px; left: 7.3%; }
+.loading-spinner { width: 16px; height: 16px; border: 2px solid #e9e5fb; border-top-color: #7965dc; border-radius: 50%; animation: spin .7s linear infinite; }
+.small-spinner { width: 14px; height: 14px; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.live-status { color: #4a947c; background: #f0faf5; border-color: #e1f3ea; }
+.live-status i { background: #4caf8b; }
+.live-metrics .metric-card { min-height: 116px; }
+.live-metric-note { margin-top: 7px; color: #9998a7; font-size: 8px; line-height: 1.4; }
+.live-setup-panel { min-height: 274px; }
+.integration-step { display: flex; align-items: center; gap: 10px; padding: 13px 0; border-bottom: 1px solid #f0eff5; }
+.integration-step:last-child { border-bottom: 0; }
+.integration-step > span:nth-child(2) { min-width: 0; flex: 1; }
+.step-check, .step-pending { display: grid; width: 25px; height: 25px; flex: none; place-items: center; color: #35a681; background: #e9f8f1; border-radius: 50%; }
+.integration-step strong, .integration-step small { display: block; }
+.integration-step strong { color: #4a485c; font-size: 9px; }
+.integration-step small { margin-top: 4px; color: #9998a7; font-size: 8px; }
+.step-status { color: #48a17f; font-size: 8px; }
+.integration-step.pending .step-pending { color: #8e7fd1; background: #f0edff; font-size: 10px; font-weight: 700; }
+.step-pending-label { color: #9a8bcd; font-size: 8px; }
+.readiness-panel { margin-top: 14px; padding: 15px 17px; }
+.readiness-icon { display: grid; width: 30px; height: 30px; place-items: center; color: #7663d9; background: #f0edff; border-radius: 8px; }
+.readiness-content { display: grid; grid-template-columns: 20px 1fr 20px 1fr auto; align-items: center; gap: 8px; margin-top: 15px; padding-top: 13px; border-top: 1px solid #f0eff5; }
+.readiness-content > span { display: grid; width: 19px; height: 19px; place-items: center; color: #7663d9; background: #f0edff; border-radius: 50%; font-size: 8px; font-weight: 700; }
+.readiness-content p { margin: 0; color: #858496; font-size: 8px; line-height: 1.5; }
+.readiness-content .text-button { white-space: nowrap; }
+.inline-state { display: flex; min-height: 112px; align-items: center; justify-content: center; gap: 9px; color: #9392a2; font-size: 9px; }
+.inline-error { display: flex; min-height: 112px; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 15px; text-align: center; }
+.inline-error strong { color: #ab6258; font-size: 10px; }
+.inline-error span { color: #9998a7; font-size: 9px; }
+.repository-card h2 { overflow-wrap: anywhere; }
+.repo-detail-stats .branch-value { max-width: 100%; overflow-wrap: anywhere; }
+.live-runs-table { min-width: 750px; }
+.live-runs-table .workflow-link { display: inline-flex; align-items: center; gap: 5px; color: #6554c0; text-decoration: none; font-size: 9px; font-weight: 600; }
+.live-runs-table .workflow-link:hover { text-decoration: underline; }
+.live-runs-table code { padding: 3px 5px; color: #78758b; background: #f6f5f9; border-radius: 4px; font-family: Consolas, monospace; font-size: 8px; }
+.status-badge.success, .status-badge.neutral, .status-badge.skipped { color: #388b6e; background: #eaf8f1; }
+.status-badge.success > i, .status-badge.neutral > i, .status-badge.skipped > i { background: #54b894; }
+.status-badge.failure, .status-badge.timed-out, .status-badge.action-required { color: #b76d57; background: #fff0ec; }
+.status-badge.failure > i, .status-badge.timed-out > i, .status-badge.action-required > i { background: #e1876e; }
+.status-badge.cancelled, .status-badge.stale { color: #818091; background: #f1f0f5; }
+.status-badge.cancelled > i, .status-badge.stale > i { background: #aaa9b6; }
+.live-runs-table .artifact-toggle { padding: 0; }
+.artifact-list { display: grid; min-width: 180px; gap: 5px; margin-top: 7px; color: #9998a7; font-size: 8px; white-space: normal; }
+.artifact-item { display: flex; min-width: 180px; align-items: center; gap: 7px; padding: 7px; background: #faf9fd; border: 1px solid #f0eff5; border-radius: 6px; }
+.artifact-item > span { min-width: 0; flex: 1; }
+.artifact-item strong, .artifact-item small { display: block; overflow-wrap: anywhere; }
+.artifact-item strong { color: #656377; font-size: 8px; }
+.artifact-item small { margin-top: 3px; color: #a09fad; font-size: 7px; }
+.artifact-item .download-button:disabled { cursor: not-allowed; opacity: .4; }
+.artifact-error { color: #ab6258; }
+.report-repo-picker { display: flex; align-items: center; gap: 9px; color: #848395; font-size: 9px; }
+.report-repo-picker select { min-width: 220px; height: 34px; padding: 0 10px; color: #58566b; background: #fff; border: 1px solid #e9e8ef; border-radius: 6px; font-size: 9px; }
+.repository-settings-link { display: flex; align-items: center; justify-content: space-between; margin-top: 13px; color: #8d8c9c; font-size: 8px; }
+.repository-settings-link a { display: inline-flex; align-items: center; gap: 5px; color: #7562d4; text-decoration: none; }
+.repository-settings-link button { padding: 4px; color: #8d8c9c; background: none; border: 0; font-size: 8px; }
+.repository-settings-link a:hover, .repository-settings-link button:hover { text-decoration: underline; }
+.connect-repo-button { display: flex; align-items: center; justify-content: center; gap: 6px; text-decoration: none; }
+.reports-summary-total { min-width: 95px; }
+.report-note button { white-space: nowrap; }
+@media (max-width: 800px) {
+  .readiness-content { grid-template-columns: 20px 1fr; }
+  .readiness-content .text-button { grid-column: 2; justify-self: start; }
+}
+@media (max-width: 560px) {
+  .loading-screen .brand { left: 5%; }
+  .live-metrics .metric-card { min-height: 105px; }
+  .readiness-content { gap: 9px; }
+  .report-repo-picker { width: 100%; align-items: flex-start; flex-direction: column; gap: 5px; }
+  .report-repo-picker select { width: 100%; }
+  .repository-settings-link { align-items: flex-start; flex-direction: column; gap: 8px; }
+  .repository-settings-link button { padding-left: 0; }
+}

@@ -4,18 +4,38 @@ Detect flaky tests in GitHub repositories, reproduce them in sandboxed container
 
 > **Status:** in development. Progress is tracked in [ROADMAP.md](ROADMAP.md) and the full design is in [ARCHITECTURE.md](ARCHITECTURE.md). "FlakeHunter" is a working name.
 
-## Dashboard demo
+## Dashboard and GitHub App setup
 
-This repository includes a responsive React dashboard prototype with a simulated GitHub sign-in, example repositories and test results, quota and CI metrics, and downloadable sample JUnit XML reports.
+The dashboard signs users in through the GitHub App OAuth flow. Repository selection happens on GitHub's App installation screen; Reruno then shows the repositories selected for installations the signed-in user can access. The dashboard reads installed repositories, recent GitHub Actions runs, and run artifacts directly from GitHub. OAuth credentials and access tokens are handled only by the server.
 
-Run the frontend locally:
+### Configure the GitHub App
+
+1. Create a GitHub App and set its **Homepage URL** to the public frontend URL.
+2. Set its **Callback URL** to `{PUBLIC_APP_URL}/api/auth/github/callback`.
+3. Set its **Setup URL** to `{PUBLIC_APP_URL}/api/github/setup`.
+4. Set `GITHUB_APP_SLUG` to the App's URL slug.
+5. Grant **Actions: read-only** repository permission to display workflow runs and download uploaded artifacts. GitHub's repository metadata permission is required for installed-repository listing.
+6. Copy the App's client ID and client secret into your local environment. Never put the secret or OAuth tokens in frontend variables.
+
+For local development, create `.env` from `.env.example`, set `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, and a random `SESSION_SECRET` of at least 32 characters. For a real GitHub redirect, expose the local app through an HTTPS tunnel and use that HTTPS URL consistently for `PUBLIC_APP_URL`, the App homepage, setup URL, and callback URL.
 
 ```bash
 npm install
 npm run dev
 ```
 
-Open the local URL printed by Vite and choose **Continue with GitHub** or **Explore the dashboard**. The demo profile is `rishu162006s`; no password is required. GitHub OAuth and backend services are not connected, and all displayed data is sample data. Use the profile button in the dashboard sidebar to sign out.
+Open the Vite URL and choose **Continue with GitHub**, or choose **Install Reruno on GitHub** to install it and select repositories. The setup URL returns the user to OAuth and then to the dashboard. Use the profile menu to sign out.
+
+The dashboard's repository list, Actions runs, and artifact ZIP downloads are live. Flaky-test counts, fixed-test counts, quota, and parsed JUnit results are intentionally shown as unavailable until the planned webhook ingestion and analysis workers are implemented. A run artifact contains JUnit XML only if the repository's workflow uploads it.
+
+The development server uses in-memory sessions. For production, build the frontend with `npm run build`, then run `npm start`; the API serves the built dashboard. Production must use HTTPS and a private Redis instance configured with `NODE_ENV=production` and `REDIS_URL`.
+
+Run the API integration tests and production frontend build with:
+
+```bash
+npm test
+npm run build
+```
 
 ## What it does
 
@@ -61,37 +81,23 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the data model, queues, caching, fail
 | Dashboard | React, TypeScript |
 | Local infrastructure | Docker Compose |
 
-## Repository layout
+## Current repository layout
 
 ```
 .
-├── apps/
-│   ├── api/             Express API: webhooks, dashboard API, auth
-│   ├── worker/          BullMQ workers: ingest, rerun, explain
-│   └── dashboard/       React dashboard
-├── services/
-│   └── analysis/        Python service: classifier, templates, LLM gateway
-├── demo/
-│   └── flaky-demo/      Test target with planted flaky tests (ground truth)
-├── docs/
-│   └── diagrams/        Architecture diagrams
-├── .github/workflows/   CI for this repository
+├── server/              Express API: GitHub OAuth, installations, Actions and artifacts
+├── src/                 React dashboard
+├── .env.example         GitHub App and session configuration template
 ├── ARCHITECTURE.md
 ├── ROADMAP.md
 └── README.md
 ```
 
-## Quick start (local infrastructure)
+The webhook ingestion, flaky-test analysis, and rerun workers described in the architecture are planned components and are not implemented yet.
 
-Prerequisites: Docker, Node.js 20 or newer, Python 3.11 or newer.
+## Local development
 
-```bash
-cp .env.example .env
-docker compose up -d
-docker compose ps
-```
-
-This starts MongoDB, two Redis instances (one for queues, one for cache) and MinIO. Application code arrives milestone by milestone, so the commands for each app are added to its own README as it lands. Start with [ROADMAP.md](ROADMAP.md).
+Prerequisites: Node.js 20 or newer and a configured GitHub App. Follow the [Dashboard and GitHub App setup](#dashboard-and-github-app-setup) section, then run `npm install` and `npm run dev`. The dashboard currently reads repositories, Actions runs, and artifacts from GitHub; no Docker Compose environment is required for this integration.
 
 ## Results
 
