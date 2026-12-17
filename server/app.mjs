@@ -7,9 +7,19 @@ import express from "express";
 import session from "express-session";
 
 const API_VERSION = "2022-11-28";
+const WORKFLOW_CONCLUSIONS = new Set([
+  "success",
+  "failure",
+  "neutral",
+  "cancelled",
+  "timed_out",
+  "action_required",
+  "stale",
+  "skipped",
+]);
 
-function requireConfig(config) {
-  const required = ["clientId", "clientSecret", "sessionSecret", "publicUrl", "callbackUrl"];
+export function validateConfig(config) {
+  const required = ["clientId", "clientSecret", "sessionSecret", "webhookSecret", "publicUrl", "callbackUrl"];
   const missing = required.filter((key) => !config[key]);
   if (missing.length) {
     throw new Error(`Missing GitHub app configuration: ${missing.join(", ")}`);
@@ -43,17 +53,36 @@ function getNextPage(linkHeader, currentUrl) {
   return nextUrl;
 }
 
-export function createApp({ config, fetchImpl = globalThis.fetch, sessionStore }) {
-  requireConfig(config);
+export function createApp({
+  config,
+  fetchImpl = globalThis.fetch,
+  sessionStore,
+  reportStore,
+  onWorkflowRun,
+}) {
+  validateConfig(config);
   if (config.nodeEnv === "production" && !sessionStore) {
     throw new Error("A shared Redis session store is required in production.");
+  }
+  if (typeof onWorkflowRun !== "function") {
+    throw new Error("A workflow run queue handler is required.");
+  }
+  if (!reportStore ||
+      typeof reportStore.listWorkflowReports !== "function" ||
+      typeof reportStore.getXmlReport !== "function") {
+    throw new Error("A PostgreSQL CI report store is required.");
   }
   const app = express();
   const apiBase = config.apiBase ?? "https://api.github.com";
   const oauthBase = config.oauthBase ?? "https://github.com";
 
   if (config.nodeEnv === "production") app.set("trust proxy", 1);
-  app.use(express.json({ limit: "32kb" }));
+  app.use(express.json({
+    limit: "1mb",
+    verify: (req, _res, rawBody) => {
+      req.rawBody = Buffer.from(rawBody);
+    },
+  }));
   app.use(session({
     name: "reruno.sid",
     secret: config.sessionSecret,
@@ -105,6 +134,28 @@ export function createApp({ config, fetchImpl = globalThis.fetch, sessionStore }
       url = getNextPage(response.headers.get("link"), url);
     }
     return items;
+  }
+
+  async function getVisibleRepositoryInstallations(req, fullName) {
+    const accessToken = await getSessionToken(req);
+    const installations = await githubCollection(
+      "/user/installations?per_page=100",
+      "installations",
+      accessToken,
+    );
+    const repositoriesByInstallation = await Promise.all(installations.map(async (installation) => {
+      const repositories = await githubCollection(
+        `/user/installations/${installation.id}/repositories?per_page=100`,
+        "repositories",
+        accessToken,
+      );
+      return repositories.some((repository) =>
+        typeof repository.full_name === "string" &&
+        repository.full_name.toLowerCase() === fullName.toLowerCase())
+        ? installation.id
+        : null;
+    }));
+    return repositoriesByInstallation.filter((installationId) => installationId !== null);
   }
 
   async function getSessionToken(req) {
@@ -169,6 +220,86 @@ export function createApp({ config, fetchImpl = globalThis.fetch, sessionStore }
   }
 
   app.get("/api/health", (_req, res) => res.json({ ok: true }));
+
+  app.post("/api/github/webhook", async (req, res, next) => {
+    const signatureMatch = req.get("x-hub-signature-256")?.match(/^sha256=([a-f0-9]{64})$/i);
+    if (!signatureMatch || !req.rawBody) {
+      return res.status(401).json({ error: "Missing or invalid GitHub webhook signature." });
+    }
+    const expectedSignature = crypto.createHmac("sha256", config.webhookSecret).update(req.rawBody).digest();
+    const receivedSignature = Buffer.from(signatureMatch[1], "hex");
+    if (receivedSignature.length !== expectedSignature.length ||
+        !crypto.timingSafeEqual(receivedSignature, expectedSignature)) {
+      return res.status(401).json({ error: "Missing or invalid GitHub webhook signature." });
+    }
+
+    if (req.get("x-github-event") !== "workflow_run") {
+      return res.status(200).json({ accepted: true, ignored: true, reason: "unsupported_event" });
+    }
+
+    const deliveryId = req.get("x-github-delivery");
+    const payload = req.body;
+    if (typeof deliveryId !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(deliveryId)) {
+      return res.status(400).json({ error: "Missing or invalid GitHub delivery ID." });
+    }
+    if (payload?.action !== "completed") {
+      return res.status(200).json({ accepted: true, ignored: true, reason: "unsupported_workflow_action" });
+    }
+
+    const repository = payload.repository;
+    const owner = repository?.owner;
+    const workflowRun = payload.workflow_run;
+    const validId = (id) => Number.isSafeInteger(id) && id > 0;
+    const validSha = (sha) => typeof sha === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha);
+    if (!validId(payload.installation?.id) ||
+        !validId(repository?.id) ||
+        typeof repository.name !== "string" ||
+        typeof repository.full_name !== "string" ||
+        typeof owner?.login !== "string" ||
+        repository.full_name.toLowerCase() !== `${owner.login}/${repository.name}`.toLowerCase() ||
+        !validId(workflowRun?.id) ||
+        !validSha(workflowRun?.head_sha) ||
+        workflowRun.status !== "completed" ||
+        !WORKFLOW_CONCLUSIONS.has(workflowRun.conclusion)) {
+      return res.status(400).json({ error: "GitHub workflow_run payload is missing required metadata." });
+    }
+
+    const metadata = {
+      deliveryId,
+      installationId: payload.installation.id,
+      repository: {
+        id: repository.id,
+        name: repository.name,
+        fullName: repository.full_name,
+        owner: owner.login,
+        private: Boolean(repository.private),
+      },
+      run: {
+        id: workflowRun.id,
+        workflowId: validId(workflowRun.workflow_id) ? workflowRun.workflow_id : null,
+        name: typeof workflowRun.name === "string" ? workflowRun.name : null,
+        number: validId(workflowRun.run_number) ? workflowRun.run_number : null,
+        attempt: validId(workflowRun.run_attempt) ? workflowRun.run_attempt : 1,
+        branch: typeof workflowRun.head_branch === "string" ? workflowRun.head_branch : null,
+        commitSha: workflowRun.head_sha,
+        event: typeof workflowRun.event === "string" ? workflowRun.event : null,
+        conclusion: workflowRun.conclusion,
+        url: typeof workflowRun.html_url === "string" ? workflowRun.html_url : null,
+        createdAt: typeof workflowRun.created_at === "string" ? workflowRun.created_at : null,
+        updatedAt: typeof workflowRun.updated_at === "string" ? workflowRun.updated_at : null,
+      },
+    };
+
+    try {
+      await onWorkflowRun(metadata);
+      res.status(200).json({ accepted: true, deliveryId });
+    } catch (error) {
+      const handoffError = new Error("Workflow metadata handoff failed.");
+      handoffError.status = 503;
+      handoffError.cause = error;
+      next(handoffError);
+    }
+  });
 
   app.get("/api/github/setup", (req, res) => {
     const installationId = req.query.installation_id;
@@ -382,6 +513,58 @@ export function createApp({ config, fetchImpl = globalThis.fetch, sessionStore }
     }
   });
 
+  app.get("/api/repositories/:owner/:repo/ci-reports", requireAuthentication, validRepositoryParams, async (req, res, next) => {
+    const fullName = `${req.params.owner}/${req.params.repo}`;
+    try {
+      const installationIds = await getVisibleRepositoryInstallations(req, fullName);
+      if (!installationIds.length) return res.json({ runs: [] });
+      const runs = await reportStore.listWorkflowReports({
+        repositoryFullName: fullName,
+        installationIds,
+        limit: 20,
+      });
+      res.json({ runs });
+    } catch (error) {
+      if (!Number.isInteger(error.status) || error.status >= 500) {
+        error.status = 503;
+        error.publicMessage = "CI reports are temporarily unavailable.";
+      }
+      next(error);
+    }
+  });
+
+  app.get("/api/repositories/:owner/:repo/ci-reports/:runId/:reportId/download", requireAuthentication, validRepositoryParams, async (req, res, next) => {
+    if (!/^\d+$/.test(req.params.runId) || !/^\d+$/.test(req.params.reportId)) {
+      return res.status(400).json({ error: "Invalid workflow run or report ID." });
+    }
+    const fullName = `${req.params.owner}/${req.params.repo}`;
+    try {
+      const installationIds = await getVisibleRepositoryInstallations(req, fullName);
+      if (!installationIds.length) {
+        return res.status(404).json({ error: "The JUnit XML report was not found." });
+      }
+      const report = await reportStore.getXmlReport({
+        repositoryFullName: fullName,
+        installationIds,
+        runId: req.params.runId,
+        reportId: req.params.reportId,
+      });
+      if (!report) return res.status(404).json({ error: "The JUnit XML report was not found." });
+      const fileName = report.fileName
+        .replace(/\\/g, "/")
+        .split("/")
+        .pop()
+        .replace(/[^A-Za-z0-9_.-]/g, "_") || "junit-report.xml";
+      res.type("application/xml").attachment(fileName).send(report.xmlContent);
+    } catch (error) {
+      if (!Number.isInteger(error.status) || error.status >= 500) {
+        error.status = 503;
+        error.publicMessage = "CI reports are temporarily unavailable.";
+      }
+      next(error);
+    }
+  });
+
   app.use("/api", (_req, res) => res.status(404).json({ error: "API endpoint not found." }));
   if (config.nodeEnv === "production") {
     const distPath = fileURLToPath(new URL("../dist/", import.meta.url));
@@ -393,14 +576,22 @@ export function createApp({ config, fetchImpl = globalThis.fetch, sessionStore }
     });
   }
   app.use((error, _req, res, _next) => {
+    if (error.type === "entity.parse.failed") {
+      return res.status(400).json({ error: "Malformed JSON request body." });
+    }
+    if (error.type === "entity.too.large") {
+      return res.status(413).json({ error: "Request body exceeds the allowed size." });
+    }
     const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 600 ? error.status : 502;
-    const message = status === 401
+    const message = error.publicMessage ?? (status === 401
       ? "GitHub authorization expired. Sign in again."
+      : status === 503
+        ? "Webhook could not be handed to the backend for processing. The delivery was not accepted."
       : status === 403
         ? error.message
         : status === 404
           ? "The requested GitHub resource was not found."
-          : "Could not load data from GitHub. Please try again.";
+            : "Could not load data from GitHub. Please try again.");
     res.status(status).json({ error: message });
   });
 

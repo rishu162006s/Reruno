@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { test } from "node:test";
 import supertest from "supertest";
 import { createApp } from "./app.mjs";
@@ -6,6 +7,7 @@ import { createApp } from "./app.mjs";
 const config = {
   clientId: "test-client",
   clientSecret: "test-secret",
+  webhookSecret: "test-webhook-secret",
   sessionSecret: "test-session-secret-that-is-long-enough",
   publicUrl: "http://localhost:5173",
   callbackUrl: "http://localhost:5173/api/auth/github/callback",
@@ -14,6 +16,62 @@ const config = {
   appSlug: "reruno-test",
   nodeEnv: "test",
 };
+
+const emptyReportStore = {
+  async listWorkflowReports() { return []; },
+  async getXmlReport() { return null; },
+};
+
+const workflowPayload = {
+  action: "completed",
+  installation: { id: 7001 },
+  repository: {
+    id: 9001,
+    name: "Reruno",
+    full_name: "rishu162006s/Reruno",
+    private: true,
+    owner: { login: "rishu162006s" },
+  },
+  workflow_run: {
+    id: 8001,
+    workflow_id: 8002,
+    name: "CI",
+    run_number: 14,
+    run_attempt: 1,
+    event: "push",
+    status: "completed",
+    conclusion: "success",
+    head_branch: "main",
+    head_sha: "a".repeat(40),
+    html_url: "https://github.com/rishu162006s/Reruno/actions/runs/8001",
+    created_at: "2026-12-17T04:30:00Z",
+    updated_at: "2026-12-17T04:31:00Z",
+  },
+};
+
+function signWebhook(body, secret = config.webhookSecret) {
+  return `sha256=${crypto.createHmac("sha256", secret).update(body).digest("hex")}`;
+}
+
+function makeApp(options = {}) {
+  return createApp({
+    config,
+    reportStore: emptyReportStore,
+    onWorkflowRun: async () => {},
+    ...options,
+  });
+}
+
+function webhookRequest(app, { body = workflowPayload, event = "workflow_run", signature, deliveryId = "delivery-8001" } = {}) {
+  const rawBody = typeof body === "string" ? body : JSON.stringify(body);
+  return supertest(app)
+    .post("/api/github/webhook")
+    .set("Content-Type", "application/json")
+    .set("X-GitHub-Event", event)
+    .set("X-GitHub-Delivery", deliveryId)
+    .set("X-Hub-Signature-256", signature ?? signWebhook(rawBody))
+    .send(rawBody);
+}
 
 function jsonResponse(body, options = {}) {
   return new Response(JSON.stringify(body), {
@@ -140,7 +198,7 @@ function makeFetch() {
 
 test("OAuth sign-in exposes installed repositories, Actions, and report artifact downloads", async () => {
   const { fetchImpl, requests } = makeFetch();
-  const agent = supertest.agent(createApp({ config, fetchImpl }));
+  const agent = supertest.agent(makeApp({ fetchImpl }));
 
   const initialStatus = await agent.get("/api/auth/status").expect(200);
   assert.equal(initialStatus.body.authenticated, false);
@@ -197,7 +255,7 @@ test("OAuth rejects missing or mismatched state without exchanging the code", as
     if (url.pathname === "/login/oauth/access_token") tokenExchangeCalled = true;
     throw new Error(`Unexpected request: ${url}`);
   };
-  const agent = supertest.agent(createApp({ config, fetchImpl }));
+  const agent = supertest.agent(makeApp({ fetchImpl }));
   await agent.get("/api/auth/github").expect(302);
 
   const response = await agent.get("/api/auth/github/callback")
@@ -210,7 +268,7 @@ test("OAuth rejects missing or mismatched state without exchanging the code", as
 
 test("GitHub setup callback validates installation IDs and continues through OAuth", async () => {
   const { fetchImpl } = makeFetch();
-  const agent = supertest.agent(createApp({ config, fetchImpl }));
+  const agent = supertest.agent(makeApp({ fetchImpl }));
   await agent.get("/api/github/setup").query({ installation_id: "7", setup_action: "install" }).expect(302).expect("Location", "/api/auth/github");
   const authorize = await agent.get("/api/auth/github").expect(302);
   const authorizeUrl = new URL(authorize.headers.location);
@@ -249,7 +307,7 @@ test("expired GitHub user tokens are refreshed server-side before reading reposi
     }
     throw new Error(`Unexpected GitHub request: ${url}`);
   };
-  const agent = supertest.agent(createApp({ config, fetchImpl }));
+  const agent = supertest.agent(makeApp({ fetchImpl }));
   const authorize = await agent.get("/api/auth/github").expect(302);
   const state = new URL(authorize.headers.location).searchParams.get("state");
   await agent.get("/api/auth/github/callback").query({ code: "mock-code", state }).expect(302);
@@ -266,4 +324,166 @@ test("production refuses to start without a shared session store", () => {
     nodeEnv: "production",
   };
   assert.throws(() => createApp({ config: productionConfig }), /shared Redis session store/);
+});
+
+test("app refuses to start without a workflow queue handler", () => {
+  assert.throws(() => createApp({ config }), /workflow run queue handler/);
+});
+
+test("CI report endpoints return authorized run summaries and the stored XML file", async () => {
+  const { fetchImpl } = makeFetch();
+  const calls = [];
+  const xmlContent = "<?xml version=\"1.0\"?><testsuite name=\"unit\"/>";
+  const reportStore = {
+    async listWorkflowReports(options) {
+      calls.push({ method: "list", options });
+      return [{
+        runId: "8001",
+        workflowName: "CI",
+        branch: "main",
+        commitSha: "a".repeat(40),
+        status: "completed",
+        conclusion: "success",
+        testsTotal: 7,
+        testsPassed: 6,
+        testsFailed: 1,
+        testsSkipped: 0,
+        reportStatus: "available",
+        reports: [{
+          id: "42",
+          fileName: "reports/junit.xml",
+          testsTotal: 7,
+          failedTestNames: ["expected failure"],
+        }],
+      }];
+    },
+    async getXmlReport(options) {
+      calls.push({ method: "download", options });
+      return { fileName: "../../junit.xml", xmlContent };
+    },
+  };
+  const agent = supertest.agent(makeApp({ fetchImpl, reportStore }));
+  const authorize = await agent.get("/api/auth/github").expect(302);
+  const state = new URL(authorize.headers.location).searchParams.get("state");
+  await agent.get("/api/auth/github/callback").query({ code: "mock-code", state }).expect(302);
+
+  const response = await agent.get("/api/repositories/rishu162006s/reruno/ci-reports").expect(200);
+  assert.equal(response.body.runs[0].testsTotal, 7);
+  assert.equal(response.body.runs[0].reports[0].id, "42");
+  assert.deepEqual(response.body.runs[0].reports[0].failedTestNames, ["expected failure"]);
+  assert.deepEqual(calls[0], {
+    method: "list",
+    options: {
+      repositoryFullName: "rishu162006s/reruno",
+      installationIds: [7],
+      limit: 20,
+    },
+  });
+
+  const inaccessible = await agent.get("/api/repositories/other-owner/private/ci-reports").expect(200);
+  assert.deepEqual(inaccessible.body, { runs: [] });
+  await agent.get("/api/repositories/other-owner/private/ci-reports/8001/42/download").expect(404);
+  assert.equal(calls.length, 1);
+
+  const download = await agent.get("/api/repositories/rishu162006s/reruno/ci-reports/8001/42/download")
+    .expect(200)
+    .expect("Content-Type", /application\/xml/)
+    .expect("Content-Disposition", /attachment; filename="junit\.xml"/);
+  assert.equal(download.text, xmlContent);
+  assert.deepEqual(calls[1].options.installationIds, [7]);
+});
+
+test("workflow_run webhook verifies HMAC and hands normalized run metadata to the backend", async () => {
+  const received = [];
+  const app = makeApp({
+    onWorkflowRun: async (metadata) => received.push(metadata),
+  });
+  const response = await webhookRequest(app).expect(200);
+
+  assert.deepEqual(response.body, { accepted: true, deliveryId: "delivery-8001" });
+  assert.deepEqual(received, [{
+    deliveryId: "delivery-8001",
+    installationId: 7001,
+    repository: {
+      id: 9001,
+      name: "Reruno",
+      fullName: "rishu162006s/Reruno",
+      owner: "rishu162006s",
+      private: true,
+    },
+    run: {
+      id: 8001,
+      workflowId: 8002,
+      name: "CI",
+      number: 14,
+      attempt: 1,
+      branch: "main",
+      commitSha: "a".repeat(40),
+      event: "push",
+      conclusion: "success",
+      url: "https://github.com/rishu162006s/Reruno/actions/runs/8001",
+      createdAt: "2026-12-17T04:30:00Z",
+      updatedAt: "2026-12-17T04:31:00Z",
+    },
+  }]);
+});
+
+test("webhook rejects missing, tampered, and malformed signatures before handoff", async () => {
+  let handedOff = false;
+  const app = makeApp({
+    onWorkflowRun: async () => { handedOff = true; },
+  });
+  const rawBody = JSON.stringify(workflowPayload);
+
+  await supertest(app)
+    .post("/api/github/webhook")
+    .set("Content-Type", "application/json")
+    .set("X-GitHub-Event", "workflow_run")
+    .set("X-GitHub-Delivery", "delivery-8001")
+    .send(rawBody)
+    .expect(401);
+
+  await webhookRequest(app, { signature: signWebhook(rawBody, "wrong-secret") }).expect(401);
+  const changedBody = rawBody.replace('"success"', '"failure"');
+  await webhookRequest(app, { body: changedBody, signature: signWebhook(rawBody) }).expect(401);
+  assert.equal(handedOff, false);
+
+  await supertest(app)
+    .post("/api/github/webhook")
+    .set("Content-Type", "application/json")
+    .send("{malformed")
+    .expect(400);
+});
+
+test("webhook ignores unrelated events and incomplete workflow actions", async () => {
+  let handoffs = 0;
+  const app = makeApp({
+    onWorkflowRun: async () => { handoffs += 1; },
+  });
+  const otherEvent = await webhookRequest(app, { event: "push" }).expect(200);
+  assert.equal(otherEvent.body.reason, "unsupported_event");
+
+  const requested = await webhookRequest(app, {
+    body: { action: "requested" },
+  }).expect(200);
+  assert.equal(requested.body.reason, "unsupported_workflow_action");
+  assert.equal(handoffs, 0);
+});
+
+test("invalid completed-run metadata is rejected and handoff failures are not acknowledged", async () => {
+  let handoffs = 0;
+  const app = makeApp({
+    onWorkflowRun: async () => {
+      handoffs += 1;
+      throw new Error("backend unavailable");
+    },
+  });
+  const invalidPayload = structuredClone(workflowPayload);
+  invalidPayload.workflow_run.head_sha = "not-a-commit";
+  await webhookRequest(app, { body: invalidPayload }).expect(400);
+  assert.equal(handoffs, 0);
+
+  const response = await webhookRequest(app).expect(503);
+  assert.equal(response.body.error, "Webhook could not be handed to the backend for processing. The delivery was not accepted.");
+  assert.equal(handoffs, 1);
 });

@@ -4,3 +4,6 @@ dist/
 .env
 .env.*
 !.env.example
+.secrets/
+test-results/
+.tsupgrader/

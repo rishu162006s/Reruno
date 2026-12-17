@@ -518,9 +518,34 @@ tbody tr:last-child td { border-bottom: 0; }
 .connect-repo-button { display: flex; align-items: center; justify-content: center; gap: 6px; text-decoration: none; }
 .reports-summary-total { min-width: 95px; }
 .report-note button { white-space: nowrap; }
+.junit-run-list { display: grid; gap: 10px; padding: 11px 0; }
+.junit-run-card { padding: 12px; background: #fcfbff; border: 1px solid #eeecf5; border-radius: 8px; }
+.junit-run-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.junit-run-heading .workflow-link { display: inline-flex; align-items: center; gap: 5px; color: #6554c0; text-decoration: none; font-size: 10px; font-weight: 650; }
+.junit-run-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 5px; color: #9291a0; font-size: 8px; }
+.junit-run-meta code { padding: 3px 5px; color: #78758b; background: #f1eff6; border-radius: 4px; font-family: Consolas, monospace; }
+.junit-run-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 7px; margin-top: 11px; }
+.junit-run-stats > span { display: grid; gap: 3px; padding: 8px; background: #fff; border: 1px solid #f0eff5; border-radius: 6px; }
+.junit-run-stats strong { color: #514f65; font-size: 11px; font-variant-numeric: tabular-nums; }
+.junit-run-stats small { color: #9897a6; font-size: 7px; }
+.junit-run-stats .failed strong { color: #bd6e5d; }
+.junit-report-files { display: grid; gap: 6px; margin-top: 9px; }
+.junit-report-file { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px; background: #fff; border: 1px solid #f0eff5; border-radius: 6px; }
+.junit-report-file > span { min-width: 0; }
+.junit-report-file strong, .junit-report-file small { display: block; overflow-wrap: anywhere; }
+.junit-report-file strong { color: #605e72; font-size: 8px; }
+.junit-report-file small { margin-top: 3px; color: #9998a7; font-size: 7px; }
+.junit-report-file .outline-button { flex: none; }
+.junit-failures { margin-top: 6px; color: #a9685c; font-size: 8px; }
+.junit-failures summary { cursor: pointer; font-weight: 600; }
+.junit-failures ul { display: grid; gap: 3px; max-height: 120px; overflow: auto; margin: 5px 0; padding-left: 17px; }
+.junit-failures li { overflow-wrap: anywhere; }
+.junit-failures small { color: #9998a7; }
+.junit-report-empty { margin-top: 10px; padding: 8px; color: #9695a3; background: #fff; border-radius: 5px; font-size: 8px; }
 @media (max-width: 800px) {
   .readiness-content { grid-template-columns: 20px 1fr; }
   .readiness-content .text-button { grid-column: 2; justify-self: start; }
+  .junit-run-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 560px) {
   .loading-screen .brand { left: 5%; }
@@ -530,4 +555,7 @@ tbody tr:last-child td { border-bottom: 0; }
   .report-repo-picker select { width: 100%; }
   .repository-settings-link { align-items: flex-start; flex-direction: column; gap: 8px; }
   .repository-settings-link button { padding-left: 0; }
+  .junit-run-heading { align-items: flex-start; flex-direction: column; }
+  .junit-run-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .junit-report-file { align-items: flex-start; flex-direction: column; }
 }

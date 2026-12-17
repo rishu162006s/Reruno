@@ -38,7 +38,9 @@ This document describes how FlakeHunter is designed: what each component does, h
            JUnit, flag suspects         N sandboxed reruns                |
                   |                           |                           v
                   v                           v                 Analysis service (Python)
-        MongoDB / ClickHouse           Docker sandboxes         classifier, templates,
+        PostgreSQL: workflow runs,     Docker sandboxes         classifier, templates,
+        JUnit XML, test cases
+        MongoDB / ClickHouse later
                                        logs -> MinIO            LangChain (optional)
                                                                           |
                                                                           v
@@ -53,16 +55,17 @@ This document describes how FlakeHunter is designed: what each component does, h
 | Component | Tech | Responsibility |
 | --- | --- | --- |
 | API server | Node, TypeScript, Express | Receives webhooks, serves dashboard API, GitHub OAuth login, live updates |
-| Ingest worker | Node, BullMQ | Downloads the JUnit report, stores per-test results, flags suspects, runs the admission gate |
+| Ingest worker | Node, BullMQ | Downloads and parses JUnit XML artifacts, stores workflow/test results in PostgreSQL |
 | Rerun worker | Node, BullMQ, dockerode | Clones the commit, builds or reuses an image, runs sandboxed reruns, computes the verdict |
 | Explain worker | Node, BullMQ | Takes explain jobs and calls the analysis service over HTTP |
 | Analysis service | Python, FastAPI | Cause classifier, report templates, optional LLM gateway (LangChain) |
 | Dashboard | React, TypeScript | Repos, flaky tests, investigation detail, trends |
 | Queue Redis | Redis, no eviction | BullMQ queues and job state |
 | Cache Redis | Redis, LRU eviction | Rebuildable data only |
-| MongoDB | MongoDB | Source of truth for tenants, runs, investigations, reports |
+| PostgreSQL | PostgreSQL | Current source of truth for workflow runs, JUnit XML files, summaries and test cases |
+| MongoDB (later) | MongoDB | Planned tenant and investigation data store |
 | ClickHouse (later) | ClickHouse | Large per-test run history and analytics |
-| Object storage | MinIO or S3 | Logs, JUnit files, rerun output |
+| Object storage | MinIO or S3 | Logs and rerun output; JUnit XML is currently stored in PostgreSQL |
 | Image registry | Docker registry or local cache | Built images keyed by lockfile hash |
 
 The API server and workers are stateless. All state lives in the data stores, which is what allows them to be restarted or scaled freely.
@@ -79,7 +82,7 @@ The API server and workers are stateless. All state lives in the data stores, wh
 
 1. CI finishes and GitHub sends `workflow_run` (completed). The payload carries metadata only: repository, commit SHA, run ID, conclusion, installation ID.
 2. The API verifies the HMAC signature, inserts the delivery ID under a unique index (duplicates are ignored), enqueues an ingest job and returns 200.
-3. The ingest worker obtains an installation token (cached in Redis), downloads the JUnit artifact and stores one result per test.
+3. The ingest worker obtains an installation token (cached in Redis), lists completed-run artifacts, scans ZIP contents for JUnit XML, parses each test case, and transactionally stores run metadata, summaries, test cases and original XML in PostgreSQL. Runs without a valid report are stored with a missing/invalid report status.
 
 ### Phase 2: detect suspects (rules first, no ML needed)
 
@@ -143,7 +146,19 @@ A rejected suspect is recorded with a status (for example `skipped_quota`) so th
 
 ## 5. Data model
 
-All collections include `tenantId` and timestamps. Indexes are listed because several provide idempotency.
+The current ingestion path uses the PostgreSQL schema in `db/schema.sql`:
+
+| Table | Purpose and key fields | Idempotency/indexes |
+| --- | --- | --- |
+| `workflow_runs` | Installation/repository identity, GitHub run/attempt, workflow name, branch, commit SHA, status/conclusion, run duration, aggregate test counts, report status | Unique installation, repository, run and attempt; indexed by repository and completion time |
+| `junit_reports` | Artifact identity, XML entry path, SHA-256, original XML, per-file test counts and duration | Unique workflow run, artifact and file; cascade-delete with run |
+| `junit_test_cases` | Suite/class/name, pass/fail/skipped status, test duration and failure/error details | Indexed by report and status; cascade-delete with report |
+
+`workflow_runs` and its report/test-case children are upserted in one transaction. Reprocessing an attempt replaces its prior report rows rather than duplicating counts. PostgreSQL stores the XML so the dashboard can authorize and download the exact ingested report.
+
+The following entities describe the later multi-tenant investigation model; they are not yet PostgreSQL tables in the current repository:
+
+Those planned collections include `tenantId` and timestamps. Indexes are listed because several provide idempotency.
 
 | Collection | Key fields | Indexes |
 | --- | --- | --- |
@@ -186,14 +201,14 @@ Each stage stores its result before the next starts, so a retry repeats one stag
 | What | Where | Lifetime | Source of truth |
 | --- | --- | --- | --- |
 | GitHub installation tokens | Cache Redis | about 1 hour, refreshed early | GitHub |
-| Webhook dedupe and "recently investigated" keys | Cache Redis | minutes to hours | MongoDB unique indexes |
+| Webhook dedupe and "recently investigated" keys | Cache Redis | minutes to hours | PostgreSQL run uniqueness / future investigation indexes |
 | Quota counters and provider-exhausted flags | Cache Redis (persisted) | until the window resets | Recomputed from run records by a reconciliation job |
 | LLM answers | Cache Redis | long, keyed by evidence hash plus prompt version plus model | Regenerated on demand |
-| Dashboard query results | Cache Redis | 30 to 60 seconds | MongoDB |
+| Dashboard query results | Cache Redis | 30 to 60 seconds | PostgreSQL for CI reports; future investigation store for analysis |
 | Dashboard static files | CDN and browser | long, versioned file names | Build output |
 | Docker image layers | Registry or local layer cache | until pruned (least recently used) | Dockerfile and lockfile |
 
-Rule: caches hold only data that can be rebuilt, and MongoDB is the source of truth. If the cache is wiped the system slows down but loses nothing. Queue state lives on a separate Redis instance configured not to evict keys, because evicting queue data would lose jobs.
+Rule: caches hold only data that can be rebuilt. PostgreSQL is the source of truth for ingested CI runs and JUnit results; the future investigation store will own analysis data. If a cache is wiped the system slows down but loses no source data. Queue state lives on a separate Redis instance configured not to evict keys, because evicting queue data would lose jobs.
 
 ## 8. Sandboxing
 
@@ -263,7 +278,7 @@ Operational basics: health endpoints on every service, restart policies, gracefu
 | --- | --- | --- |
 | API | Single stateless instance | Several instances behind a load balancer |
 | Workers | One machine, concurrency per worker type | Scale rerun workers on queue depth across machines |
-| `testResults` growth | MongoDB | Move to ClickHouse with partitioning by tenant and time |
+| `junit_test_cases` growth | PostgreSQL | Move high-volume analytics to ClickHouse with partitioning by tenant and time |
 | Redis | One instance per role | Managed or clustered Redis, separate persistence settings |
 | Image storage | Local layer cache | Shared registry so all workers reuse images |
 | GitHub rate limits | Per-installation backoff | Conditional requests, webhook-first design, spread polling |
@@ -312,8 +327,8 @@ Claims in the README must come from measurements:
 | --- | --- | --- |
 | Verdict method | Statistics from reruns | Deterministic, testable, free; an LLM cannot be trusted to decide |
 | LLM role | Optional polish | Keeps the product working when providers rate-limit or fail |
-| Core database | MongoDB | Flexible documents, unique and TTL indexes; relational data would also fit Postgres, a trade-off to revisit |
-| Run history | MongoDB first, ClickHouse later | Avoids extra infrastructure until volume justifies it |
+| CI run and JUnit database | PostgreSQL | Relational run/report/test-case schema, transactional ingestion and direct XML downloads |
+| Investigation history | PostgreSQL initially, ClickHouse later | Keep the current implementation simple and move analytics only when volume justifies it |
 | Queue | BullMQ on Redis | Retries, backoff, priorities and delays built in, native to Node |
 | Languages | Node for API and workers, Python for analysis | Right tool for each: async I/O and Docker control in Node, ML libraries in Python |
 | Two Redis instances | Queue (no eviction) and cache (LRU) | Different eviction needs; losing queue keys loses jobs |

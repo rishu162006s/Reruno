@@ -6,7 +6,7 @@ Detect flaky tests in GitHub repositories, reproduce them in sandboxed container
 
 ## Dashboard and GitHub App setup
 
-The dashboard signs users in through the GitHub App OAuth flow. Repository selection happens on GitHub's App installation screen; Reruno then shows the repositories selected for installations the signed-in user can access. The dashboard reads installed repositories, recent GitHub Actions runs, and run artifacts directly from GitHub. OAuth credentials and access tokens are handled only by the server.
+The dashboard signs users in through the GitHub App OAuth flow. Repository selection happens on GitHub's App installation screen; Reruno then shows repositories the signed-in user can access. Recent Actions runs and uploaded artifacts are read from GitHub; processed JUnit summaries and downloadable XML are stored in PostgreSQL. OAuth credentials and access tokens are handled only by the server.
 
 ### Configure the GitHub App
 
@@ -15,9 +15,20 @@ The dashboard signs users in through the GitHub App OAuth flow. Repository selec
 3. Set its **Setup URL** to `{PUBLIC_APP_URL}/api/github/setup`.
 4. Set `GITHUB_APP_SLUG` to the App's URL slug.
 5. Grant **Actions: read-only** repository permission to display workflow runs and download uploaded artifacts. GitHub's repository metadata permission is required for installed-repository listing.
-6. Copy the App's client ID and client secret into your local environment. Never put the secret or OAuth tokens in frontend variables.
+6. Copy the App's client ID, client secret, and numeric App ID into your local `.env`, and save the generated private key as `.secrets/reruno.private-key.pem`. Never put the secret, private key, or OAuth tokens in frontend variables.
+7. Set the GitHub App's **Webhook URL** to `{PUBLIC_APP_URL}/api/github/webhook`, configure a webhook secret, and subscribe to the **Workflow runs** event. Put the exact same secret in `GITHUB_WEBHOOK_SECRET`.
 
-For local development, create `.env` from `.env.example`, set `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, and a random `SESSION_SECRET` of at least 32 characters. For a real GitHub redirect, expose the local app through an HTTPS tunnel and use that HTTPS URL consistently for `PUBLIC_APP_URL`, the App homepage, setup URL, and callback URL.
+For local development, create `.env` from `.env.example`, set the GitHub App values and a random `SESSION_SECRET` of at least 32 characters, and place the downloaded PEM key at `.secrets/reruno.private-key.pem` (or update `GITHUB_PRIVATE_KEY_PATH`). `.env` and `.secrets/` are ignored by Git. For a real GitHub redirect and webhook delivery, expose the local app through an HTTPS tunnel and use that HTTPS URL consistently for `PUBLIC_APP_URL`, the App homepage, setup URL, callback URL, and webhook URL.
+
+Start Redis and PostgreSQL locally (Docker required):
+
+```bash
+docker run --name reruno-redis -p 6379:6379 -v reruno_redis_data:/data -d redis:7-alpine redis-server --appendonly yes --maxmemory-policy noeviction
+```
+
+```powershell
+docker run --name reruno-postgres -p 5432:5432 -e POSTGRES_USER=reruno -e POSTGRES_PASSWORD=reruno -e POSTGRES_DB=reruno -v reruno_postgres_data:/var/lib/postgresql/data -d postgres:16-alpine
+```
 
 ```bash
 npm install
@@ -26,9 +37,15 @@ npm run dev
 
 Open the Vite URL and choose **Continue with GitHub**, or choose **Install Reruno on GitHub** to install it and select repositories. The setup URL returns the user to OAuth and then to the dashboard. Use the profile menu to sign out.
 
-The dashboard's repository list, Actions runs, and artifact ZIP downloads are live. Flaky-test counts, fixed-test counts, quota, and parsed JUnit results are intentionally shown as unavailable until the planned webhook ingestion and analysis workers are implemented. A run artifact contains JUnit XML only if the repository's workflow uploads it.
+GitHub does not generate JUnit XML automatically. A repository's workflow must run its test reporter and upload the XML as a workflow artifact. This project's CI creates `test-results/junit.xml` and uploads it as `junit-report`. Reruno scans completed-run artifact ZIPs for JUnit XML; unrelated XML files are ignored.
 
-The development server uses in-memory sessions. For production, build the frontend with `npm run build`, then run `npm start`; the API serves the built dashboard. Production must use HTTPS and a private Redis instance configured with `NODE_ENV=production` and `REDIS_URL`.
+The API verifies `X-Hub-Signature-256` against the exact raw request body and accepts completed `workflow_run` events only. It normalizes the installation ID, repository, run ID, commit SHA, and conclusion, enqueues the metadata in BullMQ using the GitHub delivery ID as the job ID, and responds `200` after enqueueing. Queue retries use exponential backoff; completed jobs are retained for up to 30 days, subject to a 100,000-job retention cap, to deduplicate redeliveries.
+
+The ingest worker creates a short-lived RS256 GitHub App JWT, exchanges it for an installation token, and caches the token in Redis until shortly before expiry. It downloads workflow artifacts, scans ZIP entries without extracting them to disk, parses JUnit test cases, and stores run metadata, test summaries, individual test outcomes, and the original XML in PostgreSQL. The CI reports tab shows those summaries and offers the original XML as a direct download. Large archives/XML files are skipped at configured safety limits.
+
+The included GitHub Actions workflow runs tests, emits/uploads JUnit XML, and builds the dashboard on pushes to `main` and pull requests. Redis and PostgreSQL services run the queue and storage integration tests. Production runs the API and worker as separate processes (`npm start` and `npm run start:worker`) and requires Redis and PostgreSQL; use a private, non-evicting Redis instance for queue/session state and a separate cache Redis where available.
+
+The development server uses in-memory sessions. For production, build the frontend with `npm run build`, then run `npm start`; the API serves the built dashboard. Production must use HTTPS, private Redis, and PostgreSQL configured with `NODE_ENV=production`, `REDIS_URL`, and `DATABASE_URL`.
 
 Run the API integration tests and production frontend build with:
 
@@ -36,6 +53,10 @@ Run the API integration tests and production frontend build with:
 npm test
 npm run build
 ```
+
+`npm test` skips the PostgreSQL and Redis integration tests unless `DATABASE_URL` and `REDIS_URL` point to running services. CI starts both services and runs `npm run test:ci`, which uses Node's JUnit reporter and writes `test-results/junit.xml`.
+
+With both services available, `server/ingest-e2e.integration.test.mjs` exercises the signed webhook through BullMQ, the ingest worker, JUnit parsing, PostgreSQL persistence, and XML retrieval. It uses real Redis and PostgreSQL while mocking GitHub's API; testing a real delivery additionally requires a configured GitHub App and public HTTPS webhook URL.
 
 ## What it does
 
@@ -58,8 +79,9 @@ A flaky test passes and fails on the same code. CI usually retries it and moves 
 
 ```
 CI finishes -> GitHub webhook (metadata only) -> API verifies and queues
-  -> ingest worker downloads and parses the JUnit report
-  -> rules flag suspects -> admission gate checks quota, duplicates, load
+  -> ingest worker exchanges an App JWT for a cached installation token
+  -> download artifacts -> parse JUnit XML -> persist run and test cases in PostgreSQL
+  -> planned: rules flag suspects -> admission gate checks quota, duplicates, load
   -> rerun worker clones the commit, builds an image, runs N sandboxed reruns
   -> statistics give the verdict -> classifier names the cause
   -> report posted as a GitHub issue and shown on the dashboard
@@ -73,7 +95,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the data model, queues, caching, fail
 | --- | --- |
 | API and workers | Node.js, TypeScript, Express |
 | Queues | BullMQ on Redis |
-| Core data | MongoDB |
+| Workflow and JUnit data | PostgreSQL |
+| Future tenant/investigation data | MongoDB (planned) |
 | Run history (later) | ClickHouse |
 | Logs and artifacts | MinIO (S3 compatible) |
 | Sandboxing | Docker, driven from Node with dockerode |
@@ -85,7 +108,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the data model, queues, caching, fail
 
 ```
 .
-├── server/              Express API: GitHub OAuth, installations, Actions and artifacts
+├── server/              Express API, PostgreSQL report store, OAuth and BullMQ
+├── worker/              Artifact downloader, JUnit parser and GitHub App token exchange
+├── db/schema.sql        PostgreSQL workflow, report and test-case schema
 ├── src/                 React dashboard
 ├── .env.example         GitHub App and session configuration template
 ├── ARCHITECTURE.md
@@ -93,11 +118,11 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the data model, queues, caching, fail
 └── README.md
 ```
 
-The webhook ingestion, flaky-test analysis, and rerun workers described in the architecture are planned components and are not implemented yet.
+Webhook verification, BullMQ delivery, artifact/JUnit ingestion, PostgreSQL persistence, and XML downloads are implemented. Flaky-test analysis and rerun workers remain planned components.
 
 ## Local development
 
-Prerequisites: Node.js 20 or newer and a configured GitHub App. Follow the [Dashboard and GitHub App setup](#dashboard-and-github-app-setup) section, then run `npm install` and `npm run dev`. The dashboard currently reads repositories, Actions runs, and artifacts from GitHub; no Docker Compose environment is required for this integration.
+Prerequisites: Node.js 20 or newer, Redis, PostgreSQL, and a configured GitHub App. Follow the [Dashboard and GitHub App setup](#dashboard-and-github-app-setup) section, then run `npm install` and `npm run dev`. Set `DATABASE_URL` in `.env`; the API and worker create the schema on startup.
 
 ## Results
 

@@ -45,6 +45,42 @@ type Artifact = {
   createdAt: string;
 };
 
+type JunitReport = {
+  id: string;
+  artifactName: string;
+  fileName: string;
+  testsTotal: number;
+  testsPassed: number;
+  testsFailed: number;
+  testsSkipped: number;
+  testsErrors: number;
+  durationMs: number | null;
+  failedTestNames: string[];
+};
+
+type StoredWorkflowRun = {
+  runId: string;
+  workflowName: string | null;
+  runNumber: number | null;
+  runAttempt: number;
+  branch: string | null;
+  commitSha: string;
+  status: string;
+  conclusion: string;
+  runUrl: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  durationMs: string | null;
+  testsTotal: number | null;
+  testsPassed: number | null;
+  testsFailed: number | null;
+  testsSkipped: number | null;
+  testsErrors: number | null;
+  testsDurationMs: string | null;
+  reportStatus: "available" | "missing" | "invalid";
+  reports: JunitReport[];
+};
+
 type ApiError = Error & { status?: number };
 
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
@@ -135,19 +171,27 @@ function RepoAvatar({ repo, small = false }: { repo: Repository; small?: boolean
   return <span className={`repo-avatar ${color} ${small ? "small" : ""}`}>{repo.name.slice(0, 1).toUpperCase()}</span>;
 }
 
-function StatusBadge({ run }: { run: WorkflowRun }) {
+function StatusBadge({ run }: { run: Pick<WorkflowRun, "status" | "conclusion"> }) {
   const rawLabel = run.status === "completed" ? run.conclusion ?? "Completed" : run.status;
   const label = rawLabel.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
   const normalized = label.toLowerCase().replace(/\s+/g, "-");
   return <span className={`status-badge ${normalized}`}><i />{label}</span>;
 }
 
-function formatRelativeTime(date: string): string {
+function formatRelativeTime(date: string | null): string {
+  if (!date || !Number.isFinite(Date.parse(date))) return "time unavailable";
   const seconds = Math.max(0, Math.floor((Date.now() - new Date(date).getTime()) / 1000));
   if (seconds < 60) return "just now";
   if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
   if (seconds < 86400) return `${Math.floor(seconds / 3600)} hr ago`;
   return `${Math.floor(seconds / 86400)} days ago`;
+}
+
+function formatDuration(value: string | number | null): string {
+  const milliseconds = Number(value);
+  if (!Number.isFinite(milliseconds) || milliseconds < 0) return "—";
+  if (milliseconds < 60_000) return `${(milliseconds / 1000).toFixed(1)}s`;
+  return `${Math.floor(milliseconds / 60_000)}m ${Math.round((milliseconds % 60_000) / 1000)}s`;
 }
 
 function formatSize(bytes: number): string {
@@ -181,6 +225,9 @@ function App() {
   const [artifactLoading, setArtifactLoading] = useState<Record<string, boolean>>({});
   const [artifactErrors, setArtifactErrors] = useState<Record<string, string>>({});
   const [expandedRuns, setExpandedRuns] = useState<Record<string, boolean>>({});
+  const [storedReports, setStoredReports] = useState<Record<string, StoredWorkflowRun[]>>({});
+  const [storedReportsLoading, setStoredReportsLoading] = useState<Record<string, boolean>>({});
+  const [storedReportsErrors, setStoredReportsErrors] = useState<Record<string, string>>({});
   const [toast, setToast] = useState("");
 
   const refreshRepositories = useCallback(async () => {
@@ -260,12 +307,33 @@ function App() {
     if (tab === "Repositories" && selectedRepo) void loadRuns(selectedRepo);
   }, [tab, selectedRepo, loadRuns]);
 
+  const loadStoredReports = useCallback(async (repo: Repository, force = false) => {
+    if (!force && (storedReports[repo.fullName] || storedReportsLoading[repo.fullName])) return;
+    setStoredReportsLoading((current) => ({ ...current, [repo.fullName]: true }));
+    setStoredReportsErrors((current) => ({ ...current, [repo.fullName]: "" }));
+    try {
+      const result = await apiRequest<{ runs: StoredWorkflowRun[] }>(
+        `/api/repositories/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/ci-reports`,
+      );
+      setStoredReports((current) => ({ ...current, [repo.fullName]: result.runs }));
+    } catch (error) {
+      const apiError = error as ApiError;
+      if (apiError.status === 401) {
+        setAuthError("Your GitHub session expired. Please sign in again.");
+        setUser(null);
+      }
+      setStoredReportsErrors((current) => ({ ...current, [repo.fullName]: apiError.message }));
+    } finally {
+      setStoredReportsLoading((current) => ({ ...current, [repo.fullName]: false }));
+    }
+  }, [storedReports, storedReportsLoading]);
+
   useEffect(() => {
     if (tab === "CI reports" && reportRepository) {
       const repo = repositories.find((item) => item.fullName === reportRepository);
-      if (repo) void loadRuns(repo);
+      if (repo) void loadStoredReports(repo);
     }
-  }, [tab, reportRepository, repositories, loadRuns]);
+  }, [tab, reportRepository, repositories, loadStoredReports]);
 
   const filteredRepositories = useMemo(
     () => repositories.filter((repo) => repo.fullName.toLowerCase().includes(search.toLowerCase())),
@@ -278,6 +346,7 @@ function App() {
       setUser(null);
       setRepositories([]);
       setWorkflowRuns({});
+      setStoredReports({});
     } catch (error) {
       setToast((error as Error).message);
     }
@@ -314,6 +383,13 @@ function App() {
     anchor.click();
   };
 
+  const downloadJunitReport = (repo: Repository, run: StoredWorkflowRun, report: JunitReport) => {
+    const url = `/api/repositories/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/ci-reports/${run.runId}/${report.id}/download`;
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.click();
+  };
+
   if (authLoading) {
     return <main className="loading-screen"><Brand /><span className="loading-spinner" />Connecting securely to GitHub…</main>;
   }
@@ -343,7 +419,7 @@ function App() {
         <div className="page-content">
           {tab === "Overview" && <Overview user={user} appSlug={appSlug} repositories={repositories} loading={repositoriesLoading} error={repositoriesError} refresh={refreshRepositories} setToast={setToast} setTab={setTab} />}
           {tab === "Repositories" && <RepositoriesPage repos={filteredRepositories} selectedRepo={selectedRepo} onSelect={setSelectedRepo} search={search} setSearch={setSearch} runs={activeRuns} runsLoading={Boolean(selectedRepo && workflowLoading[selectedRepo.fullName])} runsError={selectedRepo ? workflowErrors[selectedRepo.fullName] : ""} reloadRuns={() => selectedRepo && void loadRuns(selectedRepo, true)} artifacts={artifacts} artifactLoading={artifactLoading} artifactErrors={artifactErrors} expandedRuns={expandedRuns} onLoadArtifacts={loadArtifacts} onDownload={downloadArtifact} repositoriesError={repositoriesError} loading={repositoriesLoading} setToast={setToast} />}
-          {tab === "CI reports" && <ReportsPage repos={repositories} selectedRepo={selectedReportRepo} onSelect={(repo) => setReportRepository(repo.fullName)} runs={selectedReportRepo ? workflowRuns[selectedReportRepo.fullName] ?? [] : []} runsLoading={Boolean(selectedReportRepo && workflowLoading[selectedReportRepo.fullName])} runsError={selectedReportRepo ? workflowErrors[selectedReportRepo.fullName] : ""} artifacts={artifacts} artifactLoading={artifactLoading} artifactErrors={artifactErrors} expandedRuns={expandedRuns} onLoadArtifacts={loadArtifacts} onDownload={downloadArtifact} setToast={setToast} />}
+          {tab === "CI reports" && <ReportsPage repos={repositories} selectedRepo={selectedReportRepo} onSelect={(repo) => setReportRepository(repo.fullName)} runs={selectedReportRepo ? storedReports[selectedReportRepo.fullName] ?? [] : []} runsLoading={Boolean(selectedReportRepo && storedReportsLoading[selectedReportRepo.fullName])} runsError={selectedReportRepo ? storedReportsErrors[selectedReportRepo.fullName] : ""} onRefresh={() => selectedReportRepo && void loadStoredReports(selectedReportRepo, true)} onDownload={downloadJunitReport} setToast={setToast} />}
         </div>
       </main>
       {toast && <div className="toast"><span className="toast-check"><Icon name="check" size={14} /></span>{toast}</div>}
@@ -365,14 +441,14 @@ function Overview({ user, appSlug, repositories, loading, error, refresh, setToa
       <section className="panel activity-panel live-setup-panel"><div className="panel-heading"><div><h2>Live integration status</h2><p>GitHub connection and analysis readiness</p></div><span className="status-badge passed"><i /> Connected</span></div>
         <div className="integration-step"><span className="step-check"><Icon name="check" size={14} /></span><span><strong>GitHub OAuth</strong><small>Signed in as @{user.login}</small></span><span className="step-status">Connected</span></div>
         <div className="integration-step"><span className="step-check"><Icon name="check" size={14} /></span><span><strong>GitHub App installation</strong><small>{repositories.length} selected repositories available</small></span><span className="step-status">Connected</span></div>
-        <div className="integration-step pending"><span className="step-pending">3</span><span><strong>Flaky-test analysis</strong><small>Webhook ingestion and analysis workers are not connected yet.</small></span><span className="step-pending-label">Next step</span></div>
+        <div className="integration-step pending"><span className="step-pending">3</span><span><strong>Flaky-test analysis</strong><small>Webhook and JUnit ingestion are active; analysis is the next stage.</small></span><span className="step-pending-label">Next step</span></div>
       </section>
       <section className="panel repo-panel"><div className="panel-heading"><div><h2>Installed repositories</h2><p>{repositories.length} available to Reruno</p></div><button className="text-button" onClick={() => setTab("Repositories")}>View all <Icon name="external" size={14} /></button></div>
         {loading ? <LoadingInline label="Loading your installations…" /> : error ? <ErrorInline message={error} /> : repositories.length ? <div className="repo-list">{repositories.slice(0, 5).map((repo) => <button className="repo-row" key={repo.id} onClick={() => { setTab("Repositories"); setToast(`Opened ${repo.fullName}`); }}><RepoAvatar repo={repo} /><span className="repo-row-info"><strong>{repo.fullName}</strong><small><span className="language-dot" />{repo.language || "Language not detected"} · {repo.private ? "Private" : "Public"}</small></span><Icon name="chevron" size={16} /></button>)}</div> : <EmptyState title="No repositories installed" message="Install Reruno on GitHub and select repositories to see them here." />}
         <a className="connect-repo-button" href="https://github.com/settings/installations" target="_blank" rel="noreferrer">Manage repository selection on GitHub <Icon name="external" size={13} /></a>
       </section>
     </div>
-    <section className="panel recent-panel readiness-panel"><div className="panel-heading"><div><h2>What happens next?</h2><p>GitHub data is live; flake detection becomes available after CI ingestion is configured.</p></div><span className="readiness-icon"><Icon name="pulse" /></span></div><div className="readiness-content"><span>1</span><p>Add the Reruno CI workflow and JUnit XML artifact upload to repositories you selected.</p><span>2</span><p>Connect the webhook and analysis workers to populate flaky-test results, history, and quota usage.</p><button className="text-button" onClick={() => setToast("See ARCHITECTURE.md for the planned webhook and worker integration.")}>View architecture <Icon name="external" size={13} /></button></div></section>
+    <section className="panel recent-panel readiness-panel"><div className="panel-heading"><div><h2>What happens next?</h2><p>CI history is stored; flaky-test detection and reruns are the next product stages.</p></div><span className="readiness-icon"><Icon name="pulse" /></span></div><div className="readiness-content"><span>1</span><p>Configure selected repositories to upload JUnit XML artifacts from each test workflow.</p><span>2</span><p>Build flaky-test analysis and rerun workers on top of the stored CI history.</p><button className="text-button" onClick={() => setToast("See ARCHITECTURE.md for the analysis and rerun design.")}>View architecture <Icon name="external" size={13} /></button></div></section>
   </>;
 }
 
@@ -391,7 +467,7 @@ function RepositoriesPage({ repos, selectedRepo, onSelect, search, setSearch, ru
       <section className="panel repo-tests-panel"><div className="panel-heading"><div><h2>Recent GitHub Actions runs</h2><p>Live workflow runs from this repository</p></div><button className="outline-button compact" onClick={reloadRuns}><Icon name="refresh" size={15} /> Refresh runs</button></div>
         {runsLoading ? <LoadingInline label="Loading GitHub Actions runs…" /> : runsError ? <ErrorInline message={runsError} /> : <WorkflowTable repo={selectedRepo} runs={runs} artifacts={artifacts} artifactLoading={artifactLoading} artifactErrors={artifactErrors} expandedRuns={expandedRuns} onLoadArtifacts={onLoadArtifacts} onDownload={onDownload} />}
       </section>
-      <div className="success-callout"><span className="success-callout-icon"><Icon name="check" size={17} /></span><span><strong>Flaky-test statistics are not connected yet</strong><small>Runs and JUnit reports will appear here after the Reruno ingestion worker is configured.</small></span></div>
+      <div className="success-callout"><span className="success-callout-icon"><Icon name="check" size={17} /></span><span><strong>JUnit report ingestion is active</strong><small>Open CI reports to view stored test summaries and download the original XML. Flaky-test analysis is not implemented yet.</small></span></div>
       <div className="repository-settings-link"><a href={getInstallUrl(selectedRepo)} target="_blank" rel="noreferrer">Change selected repositories on GitHub <Icon name="external" size={13} /></a><button onClick={() => setToast("Repository access is managed from your GitHub App installation settings.")}>About access</button></div>
       {loading && <LoadingInline label="Refreshing installed repositories…" />}
       {repositoriesError && <ErrorInline message={repositoriesError} />}
@@ -415,20 +491,36 @@ function WorkflowTable({ repo, runs, artifacts, artifactLoading, artifactErrors,
   })}</tbody></table></div>;
 }
 
-function ReportsPage({ repos, selectedRepo, onSelect, runs, runsLoading, runsError, artifacts, artifactLoading, artifactErrors, expandedRuns, onLoadArtifacts, onDownload, setToast }: {
-  repos: Repository[]; selectedRepo: Repository | null; onSelect: (repo: Repository) => void; runs: WorkflowRun[]; runsLoading: boolean; runsError: string; artifacts: Record<string, Artifact[]>; artifactLoading: Record<string, boolean>; artifactErrors: Record<string, string>; expandedRuns: Record<string, boolean>; onLoadArtifacts: (repo: Repository, run: WorkflowRun) => void; onDownload: (repo: Repository, run: WorkflowRun, artifact: Artifact) => void; setToast: (message: string) => void;
+function ReportsPage({ repos, selectedRepo, onSelect, runs, runsLoading, runsError, onRefresh, onDownload, setToast }: {
+  repos: Repository[]; selectedRepo: Repository | null; onSelect: (repo: Repository) => void; runs: StoredWorkflowRun[]; runsLoading: boolean; runsError: string; onRefresh: () => void; onDownload: (repo: Repository, run: StoredWorkflowRun, report: JunitReport) => void; setToast: (message: string) => void;
 }) {
+  const reportCount = runs.reduce((total, run) => total + run.reports.length, 0);
   return <>
-    <div className="page-heading"><div><div className="date-line">GITHUB ACTIONS <span className="heading-dot" /> WORKFLOW ARTIFACTS</div><h1>CI reports</h1><p>Browse live workflow runs and download artifacts uploaded by your CI.</p></div><button className="outline-button" onClick={() => setToast("Reruno downloads artifacts directly from the selected GitHub workflow.")}><Icon name="file" size={16} /> About reports</button></div>
-    <div className="reports-summary"><div className="reports-summary-icon"><Icon name="file" size={20} /></div><div><strong>Reports from your GitHub Actions runs</strong><p>View each run’s uploaded artifacts. JUnit XML is available when your workflow uploads it; downloads are provided as GitHub ZIP artifacts.</p></div><div className="reports-summary-total"><b>{runs.length}</b><span>recent runs</span></div></div>
+    <div className="page-heading"><div><div className="date-line">POSTGRESQL <span className="heading-dot" /> JUNIT XML</div><h1>CI reports</h1><p>Review parsed test results and download the original XML report.</p></div><button className="outline-button" onClick={() => setToast("Reports are stored after a completed workflow uploads a valid JUnit XML artifact.")}><Icon name="file" size={16} /> About reports</button></div>
+    <div className="reports-summary"><div className="reports-summary-icon"><Icon name="file" size={20} /></div><div><strong>Processed workflow test reports</strong><p>Run metadata, test outcomes, and original JUnit XML are stored in PostgreSQL.</p></div><div className="reports-summary-total"><b>{reportCount}</b><span>JUnit XML files</span></div></div>
     {!repos.length ? <section className="panel"><EmptyState title="No repositories installed" message="Install Reruno and select repositories to view their workflow reports." /></section> : <>
-      <div className="repo-page-toolbar"><label className="report-repo-picker"><span>Repository</span><select aria-label="Select repository" value={selectedRepo?.fullName ?? ""} onChange={(event) => { const repo = repos.find((item) => item.fullName === event.target.value); if (repo) onSelect(repo); }}>{repos.map((repo) => <option key={repo.id} value={repo.fullName}>{repo.fullName}</option>)}</select></label><span className="repo-total">Latest 20 runs</span></div>
-      <section className="panel reports-panel"><div className="panel-heading"><div><h2>{selectedRepo?.fullName ?? "Pipeline runs"}</h2><p>Click “View artifacts” to find downloadable JUnit XML reports.</p></div>{selectedRepo && <a className="text-button" href={`${selectedRepo.htmlUrl}/actions`} target="_blank" rel="noreferrer">Open Actions <Icon name="external" size={14} /></a>}</div>
-        {runsLoading ? <LoadingInline label="Loading live workflow runs…" /> : runsError ? <ErrorInline message={runsError} /> : selectedRepo ? <WorkflowTable repo={selectedRepo} runs={runs} artifacts={artifacts} artifactLoading={artifactLoading} artifactErrors={artifactErrors} expandedRuns={expandedRuns} onLoadArtifacts={onLoadArtifacts} onDownload={onDownload} /> : null}
-        <div className="reports-table-footer"><span>{runs.length} recent workflow runs</span><span>Only repositories selected in your GitHub App installation are shown.</span></div>
+      <div className="repo-page-toolbar"><label className="report-repo-picker"><span>Repository</span><select aria-label="Select repository" value={selectedRepo?.fullName ?? ""} onChange={(event) => { const repo = repos.find((item) => item.fullName === event.target.value); if (repo) onSelect(repo); }}>{repos.map((repo) => <option key={repo.id} value={repo.fullName}>{repo.fullName}</option>)}</select></label><span className="repo-total">Latest 20 processed runs</span></div>
+      <section className="panel reports-panel"><div className="panel-heading"><div><h2>{selectedRepo?.fullName ?? "Pipeline runs"}</h2><p>JUnit results parsed from uploaded workflow artifacts.</p></div><div className="reports-heading-actions">{selectedRepo && <button className="outline-button compact" onClick={onRefresh}><Icon name="refresh" size={14} /> Refresh</button>}{selectedRepo && <a className="text-button" href={`${selectedRepo.htmlUrl}/actions`} target="_blank" rel="noreferrer">Open Actions <Icon name="external" size={14} /></a>}</div></div>
+        {runsLoading ? <LoadingInline label="Loading stored CI reports…" /> : runsError ? <ErrorInline message={runsError} /> : selectedRepo && runs.length ? <div className="junit-run-list">{runs.map((run) => (
+          <article className="junit-run-card" key={`${run.runId}:${run.runAttempt}`}>
+            <div className="junit-run-heading">
+              <div><a className="workflow-link" href={run.runUrl ?? `${selectedRepo.htmlUrl}/actions/runs/${run.runId}`} target="_blank" rel="noreferrer">{run.workflowName || `Run #${run.runNumber ?? run.runId}`} <Icon name="external" size={12} /></a><div className="junit-run-meta"><span>{run.branch || "unknown branch"}</span><code>{run.commitSha.slice(0, 7)}</code><span>{formatRelativeTime(run.completedAt ?? run.startedAt)}</span></div></div>
+              <StatusBadge run={run} />
+            </div>
+            <div className="junit-run-stats">
+              <span><strong>{run.testsTotal ?? "—"}</strong><small>Tests</small></span>
+              <span><strong>{run.testsPassed ?? "—"}</strong><small>Passed</small></span>
+              <span className="failed"><strong>{run.testsFailed ?? "—"}</strong><small>Failed</small></span>
+              <span><strong>{run.testsSkipped ?? "—"}</strong><small>Skipped</small></span>
+              <span><strong>{formatDuration(run.durationMs)}</strong><small>Workflow duration</small></span>
+            </div>
+            {run.reports.length ? <div className="junit-report-files">{run.reports.map((report) => <div className="junit-report-file" key={report.id}><span><strong>{report.fileName}</strong><small>{report.testsTotal} tests · {report.testsPassed} passed · {report.testsFailed} failed · {report.testsSkipped} skipped</small>{report.failedTestNames.length > 0 && <details className="junit-failures"><summary>Failed tests ({report.testsFailed})</summary><ul>{report.failedTestNames.map((name, index) => <li key={`${name}:${index}`}>{name}</li>)}</ul>{report.testsFailed > report.failedTestNames.length && <small>Showing the first {report.failedTestNames.length} failed tests.</small>}</details>}</span><button className="outline-button compact" onClick={() => onDownload(selectedRepo, run, report)}><Icon name="download" size={14} /> Download XML</button></div>)}</div> : <div className="junit-report-empty">{run.reportStatus === "invalid" ? "XML artifacts were found, but none contained a valid JUnit report." : "No JUnit XML report was uploaded for this workflow run."}</div>}
+          </article>
+        ))}</div> : selectedRepo ? <EmptyState title="No processed workflow runs yet" message="Completed runs appear here after the Reruno worker processes their artifacts." /> : null}
+        <div className="reports-table-footer"><span>{runs.length} processed workflow runs · {reportCount} XML files</span><span>Access is checked against your GitHub App installations.</span></div>
       </section>
     </>}
-    <div className="report-note"><span className="note-icon">i</span><span><strong>JUnit XML uploads are required for test reports</strong><small>Reruno can display and analyze CI results once your workflow uploads a JUnit XML artifact and the ingestion worker is configured.</small></span><button onClick={() => setToast("Check the project README and architecture guide for the planned ingestion setup.")}>Setup info <Icon name="external" size={13} /></button></div>
+    <div className="report-note"><span className="note-icon">i</span><span><strong>Your workflow must upload JUnit XML</strong><small>GitHub does not generate JUnit reports automatically. Configure a test reporter and upload its XML file as a workflow artifact.</small></span><button onClick={() => setToast("See the README for a sample GitHub Actions JUnit artifact workflow.")}>Setup info <Icon name="external" size={13} /></button></div>
   </>;
 }
 
