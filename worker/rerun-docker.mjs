@@ -7,6 +7,7 @@ import { getInstallationToken } from "./github-app-auth.mjs";
 import { inspectNpmProject, resolveNodeImage } from "./npm-rerun-project.mjs";
 import { matchesOriginalFailure } from "../server/failure-signature.mjs";
 import { extractFailureEvidence } from "./failure-evidence.mjs";
+import { collectSourceContext } from "./source-context.mjs";
 
 const OUTPUT_LIMIT = 128 * 1024;
 const SHA_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
@@ -426,6 +427,7 @@ export async function createDockerRerunExecutor({
       ];
       prepared = {
         temporaryRoot,
+        repositoryPath,
         imageName: runImage,
         containerName: `reruno-${context.packetId.replace(/-/g, "")}-attempt-${context.attemptNumber}`,
         repositoryFullName,
@@ -611,6 +613,9 @@ export async function createDockerRerunExecutor({
             : "failed";
     const reproducedOriginalFailure = status === "failed" &&
       matchesOriginalFailure(outputExcerpt, prepared.failureSamples);
+    const failureEvidence = reproducedOriginalFailure
+      ? extractFailureEvidence(outputExcerpt, prepared.failureSamples)
+      : null;
     return {
       status,
       exitCode: Number.isInteger(state.ExitCode) ? state.ExitCode : result.exitCode,
@@ -623,9 +628,10 @@ export async function createDockerRerunExecutor({
       killReason: oomKilled ? "memory" : timedOut ? "timeout" :
         resourceLimited ? "process_limit" : null,
       reproducedOriginalFailure,
-      failureEvidence: reproducedOriginalFailure
-        ? extractFailureEvidence(outputExcerpt, prepared.failureSamples)
-        : null,
+      failureEvidence,
+      sourceContexts: failureEvidence
+        ? await collectSourceContext(failureEvidence.stackTrace, prepared.repositoryPath)
+        : [],
       executionConfig,
       testCommand: executionConfig.testCommand,
       errorMessage: oomKilled

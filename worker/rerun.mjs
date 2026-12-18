@@ -4,9 +4,11 @@ import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Queue, Worker } from "bullmq";
+import { MongoClient } from "mongodb";
 import IORedis from "ioredis";
 import pg from "pg";
 import { createClient } from "redis";
+import { createExplanationEvidenceStore } from "../server/explanation-evidence.ts";
 import { createQuotaStore } from "../server/quota-store.mjs";
 import { initializeReportSchema } from "../server/report-store.mjs";
 import { createRerunStore } from "../server/rerun-store.mjs";
@@ -15,10 +17,20 @@ import { readRerunConfig } from "./rerun-config.mjs";
 import { createRerunProcessor } from "./rerun-processor.mjs";
 
 const config = readRerunConfig();
+const mongoUri = process.env.MONGODB_URI;
+if (!mongoUri) {
+  throw new Error("MONGODB_URI is required to store local rerun explanation evidence.");
+}
 const privateKey = await readFile(path.resolve(config.privateKeyPath), "utf8");
 const workerId = config.workerId || `${os.hostname()}:${process.pid}:${randomUUID()}`;
 const databasePool = new pg.Pool({ connectionString: config.databaseUrl });
 await initializeReportSchema(databasePool);
+const mongoClient = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 10_000 });
+await mongoClient.connect();
+const explanationStore = createExplanationEvidenceStore(
+  mongoClient.db(process.env.MONGODB_DATABASE ?? "reruno"),
+);
+await explanationStore.ensureIndexes();
 
 const queueConnection = new IORedis(config.redisUrl, { maxRetriesPerRequest: null });
 queueConnection.on("error", (error) => console.error("Rerun queue Redis error:", error.message));
@@ -46,6 +58,7 @@ const executor = await createDockerRerunExecutor({
 });
 const processor = createRerunProcessor({
   rerunStore,
+  explanationStore,
   executor,
   workerId,
   leaseDurationMs: config.leaseDurationMs,
@@ -129,6 +142,7 @@ async function shutdown() {
   await worker.close();
   await investigationQueue.close();
   await queueConnection.quit();
+  await mongoClient.close();
   if (tokenCache.isOpen) await tokenCache.quit();
   await databasePool.end();
 }

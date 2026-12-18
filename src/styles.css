@@ -603,6 +603,16 @@ tbody tr:last-child td { border-bottom: 0; }
 .failure-cluster > p { margin: 0; padding: 9px; color: #9695a3; font-size: 8px; }
 .investigation-run-link { display: inline-flex; align-items: center; gap: 5px; margin-top: 10px; color: #7562d4; font-size: 8px; text-decoration: none; }
 .investigation-run-link:hover { text-decoration: underline; }
+.explanation-actions { display: flex; align-items: center; gap: 10px; margin-top: 11px; }
+.explanation-actions .outline-button { min-height: 28px; padding: 5px 9px; font-size: 8px; }
+.explanation-error { color: #ae5c56; font-size: 8px; }
+.investigation-explanation { margin-top: 10px; padding: 10px; color: #59576b; background: #f7f5ff; border: 1px solid #e8e4f6; border-radius: 6px; }
+.investigation-explanation-heading { display: flex; justify-content: space-between; gap: 10px; color: #6558a8; font-size: 8px; }
+.investigation-explanation-heading span { color: #908ca3; text-transform: capitalize; }
+.investigation-explanation p { margin: 8px 0 0; font-size: 9px; line-height: 1.6; overflow-wrap: anywhere; }
+.investigation-explanation p strong { color: #666174; }
+.investigation-explanation > small { display: block; margin-top: 7px; color: #8d899d; font-size: 7px; overflow-wrap: anywhere; }
+.investigation-explanation .explanation-warning { color: #956b34; }
 @media (max-width: 800px) {
   .readiness-content { grid-template-columns: 20px 1fr; }
   .readiness-content .text-button { grid-column: 2; justify-self: start; }

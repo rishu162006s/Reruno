@@ -451,6 +451,66 @@ test("CI report endpoints return authorized run summaries and the stored XML fil
   assert.deepEqual(calls[2].options.installationIds, [7]);
 });
 
+test("authenticated repository owners can request and cache a cited local explanation", async () => {
+  const { fetchImpl } = makeFetch();
+  const packetId = "d9428888-122b-5aa9-8c28-9a9e3b03b6d3";
+  const stored = [];
+  const campaign = {
+    packetId,
+    testName: "timer test",
+    outcome: "flaky",
+    outcomeReason: "mixed_matching_failures_and_passes",
+    confidence: "confirmed",
+    suspectedCause: null,
+    confirmedCause: "timer_delay",
+    validRuns: 5,
+    passedRuns: 3,
+    reproducedRuns: 2,
+  };
+  const explanationStore = {
+    async collect(id, context) {
+      assert.equal(id, packetId);
+      assert.equal(context.confidence, "confirmed");
+      return {
+        evidence: { testName: "timer test" },
+        evidenceIds: ["stack-1"],
+        tokenEstimate: 52,
+      };
+    },
+    async getCached() { return null; },
+    async saveExplanation(...args) { stored.push(args); },
+  };
+  const agent = supertest.agent(makeApp({
+    fetchImpl,
+    rerunStore: { async listCampaignReports() { return [campaign]; } },
+    explanationStore,
+    explain: async ({ evidenceIds }) => ({
+      causeCategory: "timing",
+      explanation: "The timer perturbation reproduced the matching CI failure.",
+      evidenceCited: [evidenceIds[0]],
+      suggestedFix: "Replace fixed delays with a condition-based wait.",
+      confidence: "confirmed",
+    }),
+  }));
+  const authorize = await agent.get("/api/auth/github").expect(302);
+  const state = new URL(authorize.headers.location).searchParams.get("state");
+  await agent.get("/api/auth/github/callback").query({ code: "mock-code", state }).expect(302);
+
+  const response = await agent.post(
+    `/api/repositories/rishu162006s/reruno/investigations/${packetId}/explanation`,
+  ).send({}).expect(200);
+  assert.equal(response.body.source, "huggingface");
+  assert.deepEqual(response.body.explanation.evidenceCited, ["stack-1"]);
+  assert.equal(response.body.tokenEstimate, 52);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0][0], packetId);
+
+  await agent.post(
+    `/api/repositories/other-owner/private/investigations/${packetId}/explanation`,
+  ).send({}).expect(404);
+  assert.equal(stored.length, 1);
+});
+
 test("workflow_run webhook verifies HMAC and hands normalized run metadata to the backend", async () => {
   const received = [];
   const app = makeApp({

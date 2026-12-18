@@ -260,8 +260,8 @@ explain job -> cache lookup (evidence hash) -> router (skips exhausted providers
 - **Exhaustion handling:** a 402 or 429 marks the provider exhausted until its reset time in Redis, so every worker skips it. Timeouts and invalid output also move to the next provider. A circuit breaker stops calling a repeatedly failing provider for a cooldown.
 - **Validation:** the answer must match a Pydantic schema, cite only evidence IDs that were actually sent, and claim confidence no higher than the statistics allow. One retry with the validation error, then the next provider, then the template.
 - **Cost control:** call only for confirmed flaky tests, cache by evidence hash, trim evidence, and cap tokens per tenant per day.
-- **Privacy:** some free tiers may use prompts for training. Evidence from private repositories must not go to such providers. Use a local model, a paid provider under suitable terms, or the template report. This is controlled by a setting that defaults to the safe choice.
-- **Development:** a local model through Ollama gives unlimited calls while building. It is not part of the cloud deployment.
+- **Privacy:** the current explanation service sends the compact, redacted evidence package to the configured Hugging Face Inference Provider. This includes selected test source, stack frames, rerun logs, and environment details. Do not enable hosted explanations for repositories whose data policy disallows that transfer; use the deterministic template or a separately configured local model in that case.
+- **Cost:** Hugging Face provider calls require a token and may be billed. Check the selected model/provider and account credits before enabling explanations; the service does not call the provider during CI tests.
 
 ## 10. Reliability and failure modes
 

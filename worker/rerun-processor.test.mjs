@@ -148,6 +148,73 @@ test("persists stack evidence only with its matching original failure result", a
   assert.equal(calls.completion[0].failureEvidence, evidence);
 });
 
+test("stores bounded source evidence for the local explanation path", async () => {
+  const { store } = createStore({
+    tryStartLease: async () => ({
+      status: "claimed",
+      executionId: "e27832f2-4ee3-4f82-a4de-3b9ab2057c38",
+      attemptNumber: 2,
+      context: {
+        packetId,
+        repositoryFullName: "owner/repository",
+        commitSha: "a".repeat(40),
+        testName: "should be stable",
+        stage: "baseline",
+        originalFailureFingerprint: "a".repeat(64),
+      },
+    }),
+  });
+  const records = [];
+  const { executor } = createExecutor({
+    prepare: async (_context, options) => {
+      await options.onPrepared({ nodeVersion: "v22.1.0", npmVersion: "10.8.0" });
+      return { testCommand: "npm test", metadata: { nodeVersion: "v22.1.0" } };
+    },
+    execute: async () => ({
+      status: "failed",
+      exitCode: 1,
+      durationMs: 125,
+      outputExcerpt: "AssertionError: expected 2 to equal 3",
+      reproducedOriginalFailure: true,
+      failureEvidence: {
+        signatureHash: "a".repeat(64),
+        type: "AssertionError",
+        message: "expected 2 to equal 3",
+        stackTrace: "at test (/workspace/test/example.test.js:4:2)",
+      },
+      sourceContexts: [{
+        evidenceId: "source-1",
+        filePath: "test/example.test.js",
+        line: 4,
+        column: 2,
+        startLine: 1,
+        endLine: 7,
+        source: "4: expect(actual).toBe(expected);",
+      }],
+      executionConfig: {
+        perturbationArm: null,
+        cpuLimit: "2",
+        environment: { TZ: "UTC" },
+      },
+    }),
+  });
+  const processJob = createRerunProcessor({
+    rerunStore: store,
+    explanationStore: {
+      recordExecution: async (record) => records.push(record),
+    },
+    executor,
+    workerId: "worker-evidence",
+    leaseDurationMs: 10_000,
+  });
+
+  await processJob({ data: { packet: { packet_id: packetId } } });
+  assert.equal(records.length, 1);
+  assert.equal(records[0].packetId, packetId);
+  assert.equal(records[0].sourceContexts[0].filePath, "test/example.test.js");
+  assert.equal(records[0].environment.TZ, "UTC");
+});
+
 test("persists the selected UCB1 arm before executing a perturbation", async () => {
   const calls = { selected: [], config: [], executedWith: null, completion: [] };
   const { store } = createStore({

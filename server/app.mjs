@@ -5,6 +5,10 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import session from "express-session";
+import {
+  createTemplateExplanation,
+  validateLocalExplanation,
+} from "./local-explanation.mjs";
 
 const API_VERSION = "2022-11-28";
 const WORKFLOW_CONCLUSIONS = new Set([
@@ -60,6 +64,9 @@ export function createApp({
   reportStore,
   quotaStore,
   rerunStore,
+  explanationStore,
+  explain,
+  logger = console,
   onWorkflowRun,
 }) {
   validateConfig(config);
@@ -79,6 +86,15 @@ export function createApp({
   }
   if (rerunStore && typeof rerunStore.listCampaignReports !== "function") {
     throw new Error("A PostgreSQL rerun campaign store is required.");
+  }
+  if (explanationStore &&
+      (typeof explanationStore.collect !== "function" ||
+       typeof explanationStore.getCached !== "function" ||
+       typeof explanationStore.saveExplanation !== "function")) {
+    throw new Error("A MongoDB explanation evidence store is required.");
+  }
+  if (explain !== undefined && typeof explain !== "function") {
+    throw new Error("The local explanation model client must be a function.");
   }
   const app = express();
   const apiBase = config.apiBase ?? "https://api.github.com";
@@ -582,6 +598,89 @@ export function createApp({
       if (!Number.isInteger(error.status) || error.status >= 500) {
         error.status = 503;
         error.publicMessage = "Investigation reports are temporarily unavailable.";
+      }
+      next(error);
+    }
+  });
+
+  app.post("/api/repositories/:owner/:repo/investigations/:packetId/explanation", requireAuthentication, validRepositoryParams, async (req, res, next) => {
+    if (!rerunStore || !explanationStore) {
+      return res.status(503).json({ error: "Local investigation explanations are unavailable." });
+    }
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(req.params.packetId)) {
+      return res.status(400).json({ error: "Invalid investigation packet ID." });
+    }
+    const fullName = `${req.params.owner}/${req.params.repo}`;
+    try {
+      const installationIds = await getVisibleRepositoryInstallations(req, fullName);
+      if (!installationIds.length) return res.status(404).json({ error: "Investigation not found." });
+      const reports = await rerunStore.listCampaignReports({
+        repositoryFullName: fullName,
+        installationIds,
+        limit: 50,
+      });
+      const report = reports.find((item) => item.packetId === req.params.packetId);
+      if (!report) return res.status(404).json({ error: "Investigation not found." });
+      if (report.confidence !== "confirmed" && report.confidence !== "suspected") {
+        return res.status(409).json({ error: "The campaign has not collected a final confidence label yet." });
+      }
+
+      const campaign = {
+        testName: report.testName,
+        outcome: report.outcome,
+        outcomeReason: report.outcomeReason,
+        confidence: report.confidence,
+        suspectedCause: report.suspectedCause,
+        confirmedCause: report.confirmedCause,
+        validRuns: report.validRuns,
+        passedRuns: report.passedRuns,
+        reproducedRuns: report.reproducedRuns,
+      };
+      const collected = await explanationStore.collect(req.params.packetId, campaign);
+      const evidenceHash = crypto.createHash("sha256")
+        .update(JSON.stringify({ evidence: collected.evidence, evidenceIds: collected.evidenceIds }))
+        .digest("hex");
+      const cached = await explanationStore.getCached(req.params.packetId, evidenceHash);
+      if (cached) {
+        return res.json({ explanation: cached, source: "cache", evidenceHash });
+      }
+
+      let explanation;
+      let source;
+      let warning;
+      try {
+        if (!explain) throw new Error("The Gemini explanation client is not configured.");
+        explanation = validateLocalExplanation(await explain({
+          evidence: collected.evidence,
+          evidenceIds: collected.evidenceIds,
+          confidence: campaign.confidence,
+        }), collected.evidenceIds, campaign.confidence);
+        source = "huggingface";
+        await explanationStore.saveExplanation(req.params.packetId, evidenceHash, explanation);
+      } catch (error) {
+        logger.error(JSON.stringify({
+          message: "huggingface_explanation_model_unavailable",
+          packetId: req.params.packetId,
+          error: error.name,
+        }));
+        explanation = createTemplateExplanation(campaign, collected.evidenceIds);
+        source = "template";
+        warning = "Gemini could not produce a valid explanation; this is a deterministic template.";
+      }
+      res.json({
+        explanation,
+        source,
+        ...(warning ? { warning } : {}),
+        evidenceHash,
+        tokenEstimate: collected.tokenEstimate,
+      });
+    } catch (error) {
+      if (error.message === "No rerun evidence is available for this investigation.") {
+        error.status = 409;
+        error.publicMessage = "Rerun evidence is not available for this investigation yet.";
+      } else if (!Number.isInteger(error.status) || error.status >= 500) {
+        error.status = 503;
+        error.publicMessage = "Investigation explanation is temporarily unavailable.";
       }
       next(error);
     }

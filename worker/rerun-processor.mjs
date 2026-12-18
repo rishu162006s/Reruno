@@ -8,6 +8,7 @@ function excerptTruncated(error) {
 
 export function createRerunProcessor({
   rerunStore,
+  explanationStore,
   executor,
   workerId,
   leaseDurationMs = 60_000,
@@ -147,6 +148,43 @@ export function createRerunProcessor({
         failureEvidence: result.failureEvidence,
         errorMessage: result.errorMessage,
       });
+      if (explanationStore && typeof explanationStore.recordExecution === "function") {
+        try {
+          await explanationStore.recordExecution({
+            packetId,
+            executionId: claim.executionId,
+            attemptNumber: claim.attemptNumber,
+            repositoryFullName: claim.context.repositoryFullName ?? "",
+            commitSha: claim.context.commitSha ?? "",
+            testName: claim.context.testName ?? "",
+            testCommand: result.testCommand ?? prepared?.testCommand ?? "",
+            stage: claim.context.stage ?? "baseline",
+            status: result.status,
+            durationMs: result.durationMs ?? null,
+            killedByLimit: result.killedByLimit === true,
+            reproducedOriginalFailure: result.reproducedOriginalFailure === true,
+            perturbationArm: result.executionConfig?.perturbationArm ?? null,
+            outputExcerpt: result.outputExcerpt ?? "",
+            failureEvidence: result.failureEvidence ?? null,
+            sourceContexts: result.sourceContexts ?? [],
+            environment: {
+              ...(prepared?.metadata?.nodeVersion ? { nodeVersion: prepared.metadata.nodeVersion } : {}),
+              ...(prepared?.metadata?.npmVersion ? { npmVersion: prepared.metadata.npmVersion } : {}),
+              ...(result.executionConfig?.cpuLimit
+                ? { cpuLimit: String(result.executionConfig.cpuLimit) }
+                : {}),
+              ...(result.executionConfig?.environment ?? {}),
+            },
+          });
+        } catch (error) {
+          logger.error(JSON.stringify({
+            message: "explanation_evidence_persistence_failed",
+            packetId,
+            attemptNumber: claim.attemptNumber,
+            error: error.message,
+          }));
+        }
+      }
       return {
         status: result.status,
         packetId,

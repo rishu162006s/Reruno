@@ -20,6 +20,8 @@ The dashboard signs users in through the GitHub App OAuth flow. Repository selec
 
 For local development, create `.env` from `.env.example`, set the GitHub App values and a random `SESSION_SECRET` of at least 32 characters, and place the downloaded PEM key at `.secrets/reruno.private-key.pem` (or update `GITHUB_PRIVATE_KEY_PATH`). `.env` and `.secrets/` are ignored by Git. For a real GitHub redirect and webhook delivery, expose the local app through an HTTPS tunnel and use that HTTPS URL consistently for `PUBLIC_APP_URL`, the App homepage, setup URL, callback URL, and webhook URL.
 
+Install the explanation service dependencies with `python -m pip install -r reruno_model_files/explanation-requirements.txt`. Investigation explanations use LangChain's `ChatGoogleGenerativeAI` through the local explanation API. Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), then run `npm run start:explainer` alongside the API. The default is `gemini-3.5-flash-lite`; set `GEMINI_EXPLANATION_MODEL_ID` to select another Gemini model. Gemini offers free usage for eligible models, with per-model/project quotas shown in Google AI Studio; the free tier may use submitted content to improve Google's products. Rerun source, stack traces, environment details, and logs are sent to Gemini, so use this only where your repository data policy allows it. The dashboard uses a deterministic template if the provider is unavailable, over quota, or returns invalid output. A live model smoke test is available as a manual CI workflow run and requires the `GEMINI_API_KEY` repository secret.
+
 Start Redis and PostgreSQL locally (Docker required):
 
 ```bash

@@ -140,6 +140,22 @@ type InvestigationReport = {
   failureClusters: FailureCluster[];
 };
 
+type ExplanationResult = {
+  causeCategory: string;
+  explanation: string;
+  evidenceCited: string[];
+  suggestedFix: string;
+  confidence: "confirmed" | "suspected";
+};
+
+type ExplanationResponse = {
+  explanation: ExplanationResult;
+  source: "huggingface" | "template" | "cache";
+  warning?: string;
+  evidenceHash: string;
+  tokenEstimate?: number;
+};
+
 type ApiError = Error & { status?: number };
 
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
@@ -293,6 +309,9 @@ function App() {
   const [investigations, setInvestigations] = useState<Record<string, InvestigationReport[]>>({});
   const [investigationsLoading, setInvestigationsLoading] = useState<Record<string, boolean>>({});
   const [investigationsErrors, setInvestigationsErrors] = useState<Record<string, string>>({});
+  const [explanations, setExplanations] = useState<Record<string, ExplanationResponse>>({});
+  const [explanationLoading, setExplanationLoading] = useState<Record<string, boolean>>({});
+  const [explanationErrors, setExplanationErrors] = useState<Record<string, string>>({});
   const [toast, setToast] = useState("");
 
   const refreshQuotas = useCallback(async () => {
@@ -440,6 +459,27 @@ function App() {
     }
   }, [investigations, investigationsLoading]);
 
+  const loadExplanation = useCallback(async (repo: Repository, packetId: string) => {
+    setExplanationLoading((current) => ({ ...current, [packetId]: true }));
+    setExplanationErrors((current) => ({ ...current, [packetId]: "" }));
+    try {
+      const result = await apiRequest<ExplanationResponse>(
+        `/api/repositories/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/investigations/${encodeURIComponent(packetId)}/explanation`,
+        { method: "POST", body: "{}" },
+      );
+      setExplanations((current) => ({ ...current, [packetId]: result }));
+    } catch (error) {
+      const apiError = error as ApiError;
+      if (apiError.status === 401) {
+        setAuthError("Your GitHub session expired. Please sign in again.");
+        setUser(null);
+      }
+      setExplanationErrors((current) => ({ ...current, [packetId]: apiError.message }));
+    } finally {
+      setExplanationLoading((current) => ({ ...current, [packetId]: false }));
+    }
+  }, []);
+
   useEffect(() => {
     if (tab === "CI reports" && reportRepository) {
       const repo = repositories.find((item) => item.fullName === reportRepository);
@@ -545,7 +585,7 @@ function App() {
           {tab === "Overview" && <Overview user={user} appSlug={appSlug} repositories={repositories} loading={repositoriesLoading} error={repositoriesError} refresh={refreshRepositories} setToast={setToast} setTab={setTab} quotas={quotas} quotasLoading={quotasLoading} quotasError={quotasError} availableQuotaTotal={availableQuotaTotal} quotaCapacityTotal={quotaCapacityTotal} />}
           {tab === "Repositories" && <RepositoriesPage repos={filteredRepositories} selectedRepo={selectedRepo} onSelect={setSelectedRepo} search={search} setSearch={setSearch} runs={activeRuns} runsLoading={Boolean(selectedRepo && workflowLoading[selectedRepo.fullName])} runsError={selectedRepo ? workflowErrors[selectedRepo.fullName] : ""} reloadRuns={() => selectedRepo && void loadRuns(selectedRepo, true)} artifacts={artifacts} artifactLoading={artifactLoading} artifactErrors={artifactErrors} expandedRuns={expandedRuns} onLoadArtifacts={loadArtifacts} onDownload={downloadArtifact} repositoriesError={repositoriesError} loading={repositoriesLoading} setToast={setToast} />}
           {tab === "CI reports" && <ReportsPage repos={repositories} selectedRepo={selectedReportRepo} onSelect={(repo) => setReportRepository(repo.fullName)} runs={selectedReportRepo ? storedReports[selectedReportRepo.fullName] ?? [] : []} runsLoading={Boolean(selectedReportRepo && storedReportsLoading[selectedReportRepo.fullName])} runsError={selectedReportRepo ? storedReportsErrors[selectedReportRepo.fullName] : ""} onRefresh={() => selectedReportRepo && void loadStoredReports(selectedReportRepo, true)} onDownload={downloadJunitReport} setToast={setToast} />}
-          {tab === "Investigations" && <InvestigationsPage repos={repositories} selectedRepo={selectedReportRepo} onSelect={(repo) => setReportRepository(repo.fullName)} reports={selectedReportRepo ? investigations[selectedReportRepo.fullName] ?? [] : []} loading={Boolean(selectedReportRepo && investigationsLoading[selectedReportRepo.fullName])} error={selectedReportRepo ? investigationsErrors[selectedReportRepo.fullName] : ""} onRefresh={() => selectedReportRepo && void loadInvestigations(selectedReportRepo, true)} />}
+          {tab === "Investigations" && <InvestigationsPage repos={repositories} selectedRepo={selectedReportRepo} onSelect={(repo) => setReportRepository(repo.fullName)} reports={selectedReportRepo ? investigations[selectedReportRepo.fullName] ?? [] : []} loading={Boolean(selectedReportRepo && investigationsLoading[selectedReportRepo.fullName])} error={selectedReportRepo ? investigationsErrors[selectedReportRepo.fullName] : ""} onRefresh={() => selectedReportRepo && void loadInvestigations(selectedReportRepo, true)} explanations={explanations} explanationLoading={explanationLoading} explanationErrors={explanationErrors} onExplain={(packetId) => selectedReportRepo && void loadExplanation(selectedReportRepo, packetId)} />}
         </div>
       </main>
       {toast && <div className="toast"><span className="toast-check"><Icon name="check" size={14} /></span>{toast}</div>}
@@ -665,7 +705,19 @@ function ReportsPage({ repos, selectedRepo, onSelect, runs, runsLoading, runsErr
   </>;
 }
 
-function InvestigationsPage({ repos, selectedRepo, onSelect, reports, loading, error, onRefresh }: {
+function InvestigationsPage({
+  repos,
+  selectedRepo,
+  onSelect,
+  reports,
+  loading,
+  error,
+  onRefresh,
+  explanations,
+  explanationLoading,
+  explanationErrors,
+  onExplain,
+}: {
   repos: Repository[];
   selectedRepo: Repository | null;
   onSelect: (repo: Repository) => void;
@@ -673,6 +725,10 @@ function InvestigationsPage({ repos, selectedRepo, onSelect, reports, loading, e
   loading: boolean;
   error: string;
   onRefresh: () => void;
+  explanations: Record<string, ExplanationResponse>;
+  explanationLoading: Record<string, boolean>;
+  explanationErrors: Record<string, string>;
+  onExplain: (packetId: string) => void;
 }) {
   const confirmedCount = reports.filter((report) => report.confidence === "confirmed").length;
   const flakyCount = reports.filter((report) => report.outcome === "flaky").length;
@@ -724,6 +780,26 @@ function InvestigationsPage({ repos, selectedRepo, onSelect, reports, loading, e
                 <summary><span><strong>{cluster.type || "Test failure"}: {cluster.message}</strong><small>{cluster.occurrences} matching occurrence{cluster.occurrences === 1 ? "" : "s"}</small></span><Icon name="chevron" size={14} /></summary>
                 {cluster.stackTrace ? <pre>{cluster.stackTrace}</pre> : <p>No stack trace was included in the captured test output.</p>}
               </details>)}
+            </section>}
+            {report.confidence && <div className="explanation-actions">
+              <button
+                className="outline-button"
+                disabled={Boolean(explanationLoading[report.packetId])}
+                onClick={() => onExplain(report.packetId)}
+              >
+                {explanationLoading[report.packetId] ? "Generating locally…" : "Explain evidence"}
+              </button>
+              {explanationErrors[report.packetId] && <span className="explanation-error">{explanationErrors[report.packetId]}</span>}
+            </div>}
+            {explanations[report.packetId] && <section className="investigation-explanation" aria-label="Failure explanation">
+              <div className="investigation-explanation-heading">
+                <strong>Cause explanation</strong>
+                <span>{explanations[report.packetId].explanation.confidence} · {explanations[report.packetId].source.replace(/_/g, " ")}</span>
+              </div>
+              <p>{explanations[report.packetId].explanation.explanation}</p>
+              <p><strong>Suggested fix:</strong> {explanations[report.packetId].explanation.suggestedFix}</p>
+              <small>Evidence: {explanations[report.packetId].explanation.evidenceCited.join(", ")}</small>
+              {explanations[report.packetId].warning && <small className="explanation-warning">{explanations[report.packetId].warning}</small>}
             </section>}
             {report.runUrl && <a className="investigation-run-link" href={report.runUrl} target="_blank" rel="noreferrer">View original workflow run <Icon name="external" size={12} /></a>}
           </article>;

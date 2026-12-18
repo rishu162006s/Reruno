@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_live_gemini_test:
+        description: Run one real Gemini Flash-Lite inference request using the free tier quota
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,6 +21,8 @@ jobs:
     env:
       REDIS_URL: redis://localhost:6379
       DATABASE_URL: postgres://reruno:reruno@localhost:5432/reruno
+      MONGODB_URI: mongodb://127.0.0.1:27017
+      MONGODB_DATABASE: reruno_ci
     services:
       redis:
         image: redis:7-alpine
@@ -37,6 +46,15 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ ping: 1 }).ok'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -45,10 +63,27 @@ jobs:
         with:
           node-version: 20
           cache: npm
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - name: Install dependencies
         run: npm ci
       - name: Run tests with JUnit reporting
         run: npm run test:ci
+      - name: Install lightweight explanation test dependency
+        run: python -m pip install --disable-pip-version-check -r reruno_model_files/test-requirements.txt
+      - name: Run Gemini explanation and schema tests
+        run: python -m unittest reruno_model_files.test_explanation_logic
+      - name: Install Gemini LangChain integration
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_live_gemini_test }}
+        run: python -m pip install --disable-pip-version-check -r reruno_model_files/explanation-requirements.txt
+      - name: Run live Gemini model test
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_live_gemini_test }}
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          RERUNO_RUN_LIVE_GEMINI_TEST: "1"
+        run: python -m unittest reruno_model_files.test_explanation_live
       - name: Upload JUnit XML report
         if: always()
         uses: actions/upload-artifact@v4
