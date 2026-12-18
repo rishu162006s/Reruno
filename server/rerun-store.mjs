@@ -3,6 +3,7 @@ import {
   getFailureComparisonCandidates,
   normalizeFailureSignature,
 } from "./failure-signature.mjs";
+import { classifyCampaign, diagnoseCampaignCause } from "./campaign-analysis.mjs";
 
 const PACKET_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const EXECUTION_STATUSES = new Set([
@@ -134,6 +135,8 @@ export function createRerunStore(pool, {
           ON runs.installation_id = jobs.installation_id
           AND runs.repository_id::text = jobs.packet->>'repo_id'
           AND runs.github_run_id::text = jobs.packet->>'run_id'
+          AND (jobs.packet->>'run_attempt' IS NULL OR
+            runs.run_attempt::text = jobs.packet->>'run_attempt')
         LEFT JOIN test_suspect_detections AS suspects
           ON suspects.workflow_run_id = runs.id
           AND suspects.test_key = jobs.packet->>'test_id'
@@ -358,7 +361,10 @@ export function createRerunStore(pool, {
         `SELECT perturbation_arm AS key,
           count(*)::integer AS attempt_count,
           count(*) FILTER (
-            WHERE status IN ('passed', 'failed') AND killed_by_limit = FALSE
+            WHERE killed_by_limit = FALSE AND (
+              status = 'passed' OR
+              (status = 'failed' AND reproduced_original_failure = TRUE)
+            )
           )::integer AS valid_count,
           count(*) FILTER (
             WHERE status = 'failed' AND reproduced_original_failure = TRUE
@@ -420,6 +426,7 @@ export function createRerunStore(pool, {
     killedByLimit = false,
     killReason = null,
     reproducedOriginalFailure = null,
+    failureEvidence = null,
     errorMessage = null,
   }) {
     if (!EXECUTION_STATUSES.has(status)) {
@@ -433,7 +440,9 @@ export function createRerunStore(pool, {
          SET status = $4, exit_code = $5, duration_ms = $6,
            output_excerpt = $7, output_truncated = $8, killed_by_limit = $9,
            kill_reason = $10, reproduced_original_failure = $11,
-           error_message = $12, completed_at = $13
+           failure_signature_hash = $12, failure_type = $13,
+           failure_message = $14, stack_trace = $15,
+           error_message = $16, completed_at = $17
          WHERE id = $1 AND packet_id = $2 AND worker_id = $3 AND status = 'running'
          RETURNING stage`,
         [
@@ -448,6 +457,10 @@ export function createRerunStore(pool, {
           killedByLimit,
           killReason,
           reproducedOriginalFailure,
+          failureEvidence?.signatureHash ?? null,
+          failureEvidence?.type ?? null,
+          failureEvidence?.message ?? null,
+          failureEvidence?.stackTrace ?? null,
           errorMessage,
           currentTime,
         ],
@@ -462,6 +475,28 @@ export function createRerunStore(pool, {
       if (execution.rows[0].stage !== campaign.stage) {
         throw new Error("Rerun execution stage does not match its campaign.");
       }
+      if (status === "failed" && reproducedOriginalFailure === true && failureEvidence?.signatureHash) {
+        await client.query(
+          `INSERT INTO rerun_failure_clusters (
+            packet_id, signature_hash, failure_type, failure_message, stack_trace
+          ) VALUES ($1, $2, $3, $4, $5)
+          ON CONFLICT (packet_id, signature_hash) DO UPDATE SET
+            occurrences = rerun_failure_clusters.occurrences + 1,
+            failure_type = COALESCE(rerun_failure_clusters.failure_type, EXCLUDED.failure_type),
+            stack_trace = CASE
+              WHEN rerun_failure_clusters.stack_trace = '' THEN EXCLUDED.stack_trace
+              ELSE rerun_failure_clusters.stack_trace
+            END,
+            last_seen_at = now()`,
+          [
+            packetId,
+            failureEvidence.signatureHash,
+            failureEvidence.type ?? null,
+            failureEvidence.message || "Original CI failure",
+            failureEvidence.stackTrace ?? "",
+          ],
+        );
+      }
       const terminalFailure = status === "setup_failed" ||
         status === "unsupported" || status === "infrastructure_failed";
       const advanced = await client.query(
@@ -469,17 +504,17 @@ export function createRerunStore(pool, {
          SET baseline_attempts = baseline_attempts +
                CASE WHEN stage = 'baseline' AND $2 = 'baseline' THEN 1 ELSE 0 END,
              baseline_failures = baseline_failures +
-               CASE WHEN stage = 'baseline' AND $2 = 'baseline' AND $3 = 'failed' THEN 1 ELSE 0 END,
+               CASE WHEN stage = 'baseline' AND $2 = 'baseline' AND $3 = 'failed' AND $5 THEN 1 ELSE 0 END,
              extended_baseline_attempts = extended_baseline_attempts +
                CASE WHEN stage = 'extended_baseline' AND $2 = 'extended_baseline' THEN 1 ELSE 0 END,
              extended_baseline_failures = extended_baseline_failures +
-               CASE WHEN stage = 'extended_baseline' AND $2 = 'extended_baseline' AND $3 = 'failed' THEN 1 ELSE 0 END,
+               CASE WHEN stage = 'extended_baseline' AND $2 = 'extended_baseline' AND $3 = 'failed' AND $5 THEN 1 ELSE 0 END,
              perturbation_attempts = perturbation_attempts +
                CASE WHEN stage = 'perturbation' AND $2 = 'perturbation' THEN 1 ELSE 0 END,
              updated_at = $4
          WHERE packet_id = $1
          RETURNING *`,
-        [packetId, campaign.stage, status, currentTime],
+        [packetId, campaign.stage, status, currentTime, reproducedOriginalFailure === true],
       );
       let updatedCampaign = advanced.rows[0];
       let campaignComplete = false;
@@ -487,7 +522,8 @@ export function createRerunStore(pool, {
       if (terminalFailure) {
         updatedCampaign = (await client.query(
           `UPDATE rerun_campaigns
-           SET stage = 'failed', outcome = $2, updated_at = $3
+           SET stage = 'failed', outcome = 'failing', confidence = 'suspected',
+             outcome_reason = $2, updated_at = $3
            WHERE packet_id = $1 RETURNING *`,
           [packetId, status, currentTime],
         )).rows[0];
@@ -524,30 +560,31 @@ export function createRerunStore(pool, {
 
       if (campaignComplete && !terminalFailure) {
         const evidence = await client.query(
-          `SELECT count(*) FILTER (WHERE status IN ('passed', 'failed')
-                    AND killed_by_limit = FALSE)::integer AS valid_runs,
-            count(*) FILTER (WHERE status = 'passed' AND killed_by_limit = FALSE)::integer AS passed_runs,
-            count(*) FILTER (WHERE reproduced_original_failure = TRUE
-                    AND killed_by_limit = FALSE)::integer AS reproduced_runs
+          `SELECT stage, perturbation_arm AS "perturbationArm", status,
+              reproduced_original_failure AS "reproducedOriginalFailure",
+              killed_by_limit AS "killedByLimit"
            FROM rerun_executions WHERE packet_id = $1`,
           [packetId],
         );
-        const { valid_runs: validRuns, passed_runs: passedRuns, reproduced_runs: reproducedRuns } =
-          evidence.rows[0];
-        const outcome = Number(validRuns) === 0
-          ? "inconclusive_resource_limits"
-          : !updatedCampaign.original_failure_fingerprint
-            ? "insufficient_failure_signature"
-            : Number(reproducedRuns) > 0 && Number(passedRuns) > 0
-              ? "flaky"
-              : Number(reproducedRuns) > 0
-                ? "consistent_failure"
-                : "not_reproduced";
+        const executions = evidence.rows;
+        const verdict = classifyCampaign(executions);
+        const diagnosis = diagnoseCampaignCause(executions);
         updatedCampaign = (await client.query(
           `UPDATE rerun_campaigns
-           SET stage = 'completed', outcome = $2, updated_at = $3
+           SET stage = 'completed', outcome = $2, confidence = $3,
+             outcome_reason = $4, suspected_cause = $5, confirmed_cause = $6,
+             diagnosis_evidence = $7::jsonb, updated_at = $8
            WHERE packet_id = $1 RETURNING *`,
-          [packetId, outcome, currentTime],
+          [
+            packetId,
+            verdict.outcome,
+            verdict.confidence,
+            verdict.reason,
+            diagnosis.suspectedCause,
+            diagnosis.confirmedCause,
+            JSON.stringify(diagnosis.evidence),
+            currentTime,
+          ],
         )).rows[0];
       }
       if (!campaignComplete) {
@@ -571,6 +608,88 @@ export function createRerunStore(pool, {
     });
   }
 
+  async function listCampaignReports({ repositoryFullName, installationIds, limit = 50 }) {
+    if (!installationIds.length) return [];
+    const safeLimit = Number.isSafeInteger(limit) ? Math.min(Math.max(limit, 1), 100) : 50;
+    const result = await pool.query(
+      `SELECT
+        campaign.packet_id::text AS "packetId",
+        campaign.stage,
+        campaign.outcome,
+        campaign.outcome_reason AS "outcomeReason",
+        campaign.confidence,
+        campaign.suspected_cause AS "suspectedCause",
+        campaign.confirmed_cause AS "confirmedCause",
+        campaign.diagnosis_evidence AS "diagnosisEvidence",
+        campaign.baseline_attempts AS "baselineAttempts",
+        campaign.baseline_failures AS "baselineFailures",
+        campaign.extended_baseline_attempts AS "extendedBaselineAttempts",
+        campaign.extended_baseline_failures AS "extendedBaselineFailures",
+        campaign.perturbation_attempts AS "perturbationAttempts",
+        campaign.created_at AS "createdAt",
+        campaign.updated_at AS "updatedAt",
+        runs.github_run_id::text AS "runId",
+        runs.commit_sha AS "commitSha",
+        runs.workflow_name AS "workflowName",
+        runs.run_url AS "runUrl",
+        suspects.test_name AS "testName",
+        COALESCE(execution_stats.valid_runs, 0)::integer AS "validRuns",
+        COALESCE(execution_stats.passed_runs, 0)::integer AS "passedRuns",
+        COALESCE(execution_stats.reproduced_runs, 0)::integer AS "reproducedRuns",
+        COALESCE(execution_stats.resource_limited_runs, 0)::integer AS "resourceLimitedRuns",
+        COALESCE(
+          (
+            SELECT jsonb_agg(jsonb_build_object(
+              'signatureHash', clusters.signature_hash,
+              'type', clusters.failure_type,
+              'message', clusters.failure_message,
+              'stackTrace', clusters.stack_trace,
+              'occurrences', clusters.occurrences,
+              'firstSeenAt', clusters.first_seen_at,
+              'lastSeenAt', clusters.last_seen_at
+            ) ORDER BY clusters.occurrences DESC, clusters.failure_message)
+            FROM rerun_failure_clusters AS clusters
+            WHERE clusters.packet_id = campaign.packet_id
+          ),
+          '[]'::jsonb
+        ) AS "failureClusters"
+      FROM rerun_campaigns AS campaign
+      JOIN investigation_jobs AS jobs ON jobs.packet_id = campaign.packet_id
+      JOIN workflow_runs AS runs
+        ON runs.installation_id = jobs.installation_id
+        AND runs.repository_id::text = jobs.packet->>'repo_id'
+        AND runs.github_run_id::text = jobs.packet->>'run_id'
+      JOIN test_suspect_detections AS suspects
+        ON suspects.workflow_run_id = runs.id
+        AND suspects.test_key = jobs.packet->>'test_id'
+      LEFT JOIN LATERAL (
+        SELECT
+          count(*) FILTER (
+            WHERE killed_by_limit = FALSE AND (
+              status = 'passed' OR
+              (status = 'failed' AND reproduced_original_failure = TRUE)
+            )
+          ) AS valid_runs,
+          count(*) FILTER (WHERE status = 'passed' AND killed_by_limit = FALSE) AS passed_runs,
+          count(*) FILTER (
+            WHERE status = 'failed' AND reproduced_original_failure = TRUE
+              AND killed_by_limit = FALSE
+          ) AS reproduced_runs,
+          count(*) FILTER (WHERE killed_by_limit = TRUE) AS resource_limited_runs
+        FROM rerun_executions AS executions
+        WHERE executions.packet_id = campaign.packet_id
+      ) AS execution_stats ON TRUE
+      WHERE lower(runs.repository_full_name) = lower($1)
+        AND jobs.installation_id = ANY($2::bigint[])
+        AND (jobs.packet->>'run_attempt' IS NULL OR
+          runs.run_attempt::text = jobs.packet->>'run_attempt')
+      ORDER BY campaign.created_at DESC, campaign.packet_id
+      LIMIT $3`,
+      [repositoryFullName, installationIds, safeLimit],
+    );
+    return result.rows;
+  }
+
   return {
     tryStartLease,
     renewLease,
@@ -579,5 +698,6 @@ export function createRerunStore(pool, {
     selectPerturbationArm,
     saveExecutionConfig,
     completeExecution,
+    listCampaignReports,
   };
 }

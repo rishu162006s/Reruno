@@ -119,6 +119,35 @@ test("persists unsupported projects as terminal rerun outcomes", async () => {
   assert.deepEqual(executorCalls.cleanup, [undefined]);
 });
 
+test("persists stack evidence only with its matching original failure result", async () => {
+  const { store, calls } = createStore();
+  const evidence = {
+    signatureHash: "a".repeat(64),
+    type: "AssertionError",
+    message: "expected 2 to equal 3",
+    stackTrace: "at test (test.js:1:2)",
+  };
+  const { executor } = createExecutor({
+    execute: async () => ({
+      status: "failed",
+      exitCode: 1,
+      durationMs: 125,
+      outputExcerpt: "AssertionError: expected 2 to equal 3",
+      reproducedOriginalFailure: true,
+      failureEvidence: evidence,
+    }),
+  });
+  const processJob = createRerunProcessor({
+    rerunStore: store,
+    executor,
+    workerId: "worker-evidence",
+    leaseDurationMs: 10_000,
+  });
+
+  await processJob({ data: { packet: { packet_id: packetId } } });
+  assert.equal(calls.completion[0].failureEvidence, evidence);
+});
+
 test("persists the selected UCB1 arm before executing a perturbation", async () => {
   const calls = { selected: [], config: [], executedWith: null, completion: [] };
   const { store } = createStore({

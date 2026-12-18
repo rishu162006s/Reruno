@@ -144,6 +144,7 @@ export function createRerunProcessor({
         killedByLimit: result.killedByLimit,
         killReason: result.killReason,
         reproducedOriginalFailure: result.reproducedOriginalFailure,
+        failureEvidence: result.failureEvidence,
         errorMessage: result.errorMessage,
       });
       return {

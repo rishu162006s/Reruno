@@ -154,6 +154,11 @@ CREATE TABLE IF NOT EXISTS rerun_campaigns (
   perturbation_attempts INTEGER NOT NULL DEFAULT 0 CHECK (perturbation_attempts >= 0),
   original_failure_fingerprint TEXT,
   outcome TEXT,
+  outcome_reason TEXT,
+  confidence TEXT CHECK (confidence IS NULL OR confidence IN ('confirmed', 'suspected')),
+  suspected_cause TEXT,
+  confirmed_cause TEXT,
+  diagnosis_evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
   config JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -190,6 +195,10 @@ CREATE TABLE IF NOT EXISTS rerun_executions (
   killed_by_limit BOOLEAN NOT NULL DEFAULT FALSE,
   kill_reason TEXT,
   reproduced_original_failure BOOLEAN,
+  failure_signature_hash TEXT,
+  failure_type TEXT,
+  failure_message TEXT,
+  stack_trace TEXT,
   execution_config JSONB,
   error_message TEXT,
   started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -206,6 +215,16 @@ ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS kill_reason TEXT;
 ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS reproduced_original_failure BOOLEAN;
 ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS execution_config JSONB;
 ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS package_json_sha256 TEXT;
+ALTER TABLE rerun_campaigns ADD COLUMN IF NOT EXISTS outcome_reason TEXT;
+ALTER TABLE rerun_campaigns ADD COLUMN IF NOT EXISTS confidence TEXT;
+ALTER TABLE rerun_campaigns ADD COLUMN IF NOT EXISTS suspected_cause TEXT;
+ALTER TABLE rerun_campaigns ADD COLUMN IF NOT EXISTS confirmed_cause TEXT;
+ALTER TABLE rerun_campaigns ADD COLUMN IF NOT EXISTS diagnosis_evidence JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE rerun_campaigns ALTER COLUMN diagnosis_evidence SET DEFAULT '{}'::jsonb;
+ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS failure_signature_hash TEXT;
+ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS failure_type TEXT;
+ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS failure_message TEXT;
+ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS stack_trace TEXT;
 ALTER TABLE rerun_executions DROP CONSTRAINT IF EXISTS rerun_executions_stage_check;
 ALTER TABLE rerun_executions ADD CONSTRAINT rerun_executions_stage_check
   CHECK (stage IN ('baseline', 'extended_baseline', 'perturbation'));
@@ -220,3 +239,15 @@ CREATE INDEX IF NOT EXISTS rerun_executions_packet_started_idx
 CREATE INDEX IF NOT EXISTS rerun_executions_campaign_arm_idx
   ON rerun_executions (packet_id, stage, perturbation_arm)
   WHERE perturbation_arm IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS rerun_failure_clusters (
+  packet_id UUID NOT NULL REFERENCES rerun_campaigns(packet_id) ON DELETE CASCADE,
+  signature_hash TEXT NOT NULL,
+  failure_type TEXT,
+  failure_message TEXT NOT NULL,
+  stack_trace TEXT NOT NULL DEFAULT '',
+  occurrences INTEGER NOT NULL DEFAULT 1 CHECK (occurrences > 0),
+  first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (packet_id, signature_hash)
+);

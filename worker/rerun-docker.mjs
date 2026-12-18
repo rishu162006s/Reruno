@@ -6,6 +6,7 @@ import path from "node:path";
 import { getInstallationToken } from "./github-app-auth.mjs";
 import { inspectNpmProject, resolveNodeImage } from "./npm-rerun-project.mjs";
 import { matchesOriginalFailure } from "../server/failure-signature.mjs";
+import { extractFailureEvidence } from "./failure-evidence.mjs";
 
 const OUTPUT_LIMIT = 128 * 1024;
 const SHA_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
@@ -363,14 +364,28 @@ export async function createDockerRerunExecutor({
         },
       });
       const finalImageKey = createHash("sha256")
-        .update(`${context.installationId}\n${repositoryFullName}\n${context.commitSha}\n${imageCacheKey}`)
+        .update(`reruno-executor-v2\n${context.installationId}\n${repositoryFullName}\n${context.commitSha}\n${imageCacheKey}`)
         .digest("hex");
       const runImage = imageTag(`run:${finalImageKey}`);
       if (!await imageExists(runImage, signal)) {
+        await writeFile(path.join(sourceContext, ".reruno-timer-delay.cjs"), [
+          "const delay = Number(process.env.RERUNO_TIMER_DELAY_MS);",
+          "if (Number.isFinite(delay) && delay > 0) {",
+          "  for (const name of ['setTimeout', 'setInterval']) {",
+          "    const original = globalThis[name];",
+          "    globalThis[name] = function (callback, milliseconds, ...args) {",
+          "      const duration = Number(milliseconds);",
+          "      return original.call(this, callback, (Number.isFinite(duration) ? duration : 0) + delay, ...args);",
+          "    };",
+          "  }",
+          "}",
+          "",
+        ].join("\n"));
         await writeFile(path.join(sourceContext, "Dockerfile"), [
           `FROM ${dependencyImage}`,
           "WORKDIR /workspace",
           "COPY --chown=node:node . /workspace",
+          "COPY --chown=node:node .reruno-timer-delay.cjs /opt/reruno-timer-delay.cjs",
           "RUN chown node:node /workspace",
           "USER node",
           "RUN npm rebuild --no-audit --no-fund && \\",
@@ -407,6 +422,7 @@ export async function createDockerRerunExecutor({
         ...(testCommand.runner === "vitest" || testCommand.runner === "jest"
           ? ["order_shuffled"]
           : []),
+        "timer_delay",
       ];
       prepared = {
         temporaryRoot,
@@ -487,6 +503,11 @@ export async function createDockerRerunExecutor({
       } else {
         throw new Error("The selected test runner does not support test-order perturbation.");
       }
+    } else if (perturbationArm === "timer_delay") {
+      environment = {
+        RERUNO_TIMER_DELAY_MS: "50",
+        NODE_OPTIONS: "--require=/opt/reruno-timer-delay.cjs",
+      };
     } else if (perturbationArm !== null) {
       throw new Error(`Unsupported rerun perturbation arm: ${perturbationArm}.`);
     }
@@ -588,6 +609,8 @@ export async function createDockerRerunExecutor({
           : result.exitCode === 0
             ? "passed"
             : "failed";
+    const reproducedOriginalFailure = status === "failed" &&
+      matchesOriginalFailure(outputExcerpt, prepared.failureSamples);
     return {
       status,
       exitCode: Number.isInteger(state.ExitCode) ? state.ExitCode : result.exitCode,
@@ -599,8 +622,10 @@ export async function createDockerRerunExecutor({
       killedByLimit: oomKilled || timedOut || resourceLimited,
       killReason: oomKilled ? "memory" : timedOut ? "timeout" :
         resourceLimited ? "process_limit" : null,
-      reproducedOriginalFailure: status === "failed" &&
-        matchesOriginalFailure(outputExcerpt, prepared.failureSamples),
+      reproducedOriginalFailure,
+      failureEvidence: reproducedOriginalFailure
+        ? extractFailureEvidence(outputExcerpt, prepared.failureSamples)
+        : null,
       executionConfig,
       testCommand: executionConfig.testCommand,
       errorMessage: oomKilled

@@ -59,6 +59,7 @@ export function createApp({
   sessionStore,
   reportStore,
   quotaStore,
+  rerunStore,
   onWorkflowRun,
 }) {
   validateConfig(config);
@@ -75,6 +76,9 @@ export function createApp({
   }
   if (quotaStore && typeof quotaStore.getStatus !== "function") {
     throw new Error("A PostgreSQL investigation quota store is required.");
+  }
+  if (rerunStore && typeof rerunStore.listCampaignReports !== "function") {
+    throw new Error("A PostgreSQL rerun campaign store is required.");
   }
   const app = express();
   const apiBase = config.apiBase ?? "https://api.github.com";
@@ -555,6 +559,29 @@ export function createApp({
       if (!Number.isInteger(error.status) || error.status >= 500) {
         error.status = 503;
         error.publicMessage = "CI reports are temporarily unavailable.";
+      }
+      next(error);
+    }
+  });
+
+  app.get("/api/repositories/:owner/:repo/investigations", requireAuthentication, validRepositoryParams, async (req, res, next) => {
+    if (!rerunStore) {
+      return res.status(503).json({ error: "Investigation reports are temporarily unavailable." });
+    }
+    const fullName = `${req.params.owner}/${req.params.repo}`;
+    try {
+      const installationIds = await getVisibleRepositoryInstallations(req, fullName);
+      if (!installationIds.length) return res.json({ reports: [] });
+      const reports = await rerunStore.listCampaignReports({
+        repositoryFullName: fullName,
+        installationIds,
+        limit: 50,
+      });
+      res.json({ reports });
+    } catch (error) {
+      if (!Number.isInteger(error.status) || error.status >= 500) {
+        error.status = 503;
+        error.publicMessage = "Investigation reports are temporarily unavailable.";
       }
       next(error);
     }

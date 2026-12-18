@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
-type Tab = "Overview" | "Repositories" | "CI reports";
+type Tab = "Overview" | "Repositories" | "CI reports" | "Investigations";
 
 type GitHubUser = {
   id: number;
@@ -102,6 +102,42 @@ type StoredWorkflowRun = {
   reportStatus: "available" | "missing" | "invalid";
   reports: JunitReport[];
   suspectedTests?: SuspectedTest[];
+};
+
+type FailureCluster = {
+  signatureHash: string;
+  type: string | null;
+  message: string;
+  stackTrace: string;
+  occurrences: number;
+};
+
+type InvestigationReport = {
+  packetId: string;
+  stage: string;
+  outcome: "flaky" | "failing" | "not_reproduced" | null;
+  outcomeReason: string | null;
+  confidence: "confirmed" | "suspected" | null;
+  suspectedCause: string | null;
+  confirmedCause: string | null;
+  diagnosisEvidence: Record<string, unknown> | null;
+  baselineAttempts: number;
+  baselineFailures: number;
+  extendedBaselineAttempts: number;
+  extendedBaselineFailures: number;
+  perturbationAttempts: number;
+  validRuns: number;
+  passedRuns: number;
+  reproducedRuns: number;
+  resourceLimitedRuns: number;
+  runId: string;
+  commitSha: string;
+  workflowName: string | null;
+  runUrl: string | null;
+  testName: string;
+  createdAt: string;
+  updatedAt: string;
+  failureClusters: FailureCluster[];
 };
 
 type ApiError = Error & { status?: number };
@@ -254,6 +290,9 @@ function App() {
   const [storedReports, setStoredReports] = useState<Record<string, StoredWorkflowRun[]>>({});
   const [storedReportsLoading, setStoredReportsLoading] = useState<Record<string, boolean>>({});
   const [storedReportsErrors, setStoredReportsErrors] = useState<Record<string, string>>({});
+  const [investigations, setInvestigations] = useState<Record<string, InvestigationReport[]>>({});
+  const [investigationsLoading, setInvestigationsLoading] = useState<Record<string, boolean>>({});
+  const [investigationsErrors, setInvestigationsErrors] = useState<Record<string, string>>({});
   const [toast, setToast] = useState("");
 
   const refreshQuotas = useCallback(async () => {
@@ -380,12 +419,40 @@ function App() {
     }
   }, [storedReports, storedReportsLoading]);
 
+  const loadInvestigations = useCallback(async (repo: Repository, force = false) => {
+    if (!force && (investigations[repo.fullName] || investigationsLoading[repo.fullName])) return;
+    setInvestigationsLoading((current) => ({ ...current, [repo.fullName]: true }));
+    setInvestigationsErrors((current) => ({ ...current, [repo.fullName]: "" }));
+    try {
+      const result = await apiRequest<{ reports: InvestigationReport[] }>(
+        `/api/repositories/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/investigations`,
+      );
+      setInvestigations((current) => ({ ...current, [repo.fullName]: result.reports }));
+    } catch (error) {
+      const apiError = error as ApiError;
+      if (apiError.status === 401) {
+        setAuthError("Your GitHub session expired. Please sign in again.");
+        setUser(null);
+      }
+      setInvestigationsErrors((current) => ({ ...current, [repo.fullName]: apiError.message }));
+    } finally {
+      setInvestigationsLoading((current) => ({ ...current, [repo.fullName]: false }));
+    }
+  }, [investigations, investigationsLoading]);
+
   useEffect(() => {
     if (tab === "CI reports" && reportRepository) {
       const repo = repositories.find((item) => item.fullName === reportRepository);
       if (repo) void loadStoredReports(repo);
     }
   }, [tab, reportRepository, repositories, loadStoredReports]);
+
+  useEffect(() => {
+    if (tab === "Investigations" && reportRepository) {
+      const repo = repositories.find((item) => item.fullName === reportRepository);
+      if (repo) void loadInvestigations(repo);
+    }
+  }, [tab, reportRepository, repositories, loadInvestigations]);
 
   const filteredRepositories = useMemo(
     () => repositories.filter((repo) => repo.fullName.toLowerCase().includes(search.toLowerCase())),
@@ -401,6 +468,7 @@ function App() {
       setQuotasError("");
       setWorkflowRuns({});
       setStoredReports({});
+      setInvestigations({});
     } catch (error) {
       setToast((error as Error).message);
     }
@@ -464,7 +532,7 @@ function App() {
         <div className="workspace-switch"><img className="workspace-avatar github-avatar" src={user.avatarUrl} alt="" /><span><strong>{user.login}</strong><small>GitHub account</small></span><Icon name="down" size={15} /></div>
         <div className="nav-label">MENU</div>
         <nav className="side-nav" aria-label="Main navigation">
-          {(["Overview", "Repositories", "CI reports"] as Tab[]).map((item) => <button key={item} className={`nav-item ${tab === item ? "active" : ""}`} onClick={() => { setTab(item); setSelectedRepo(null); }}><Icon name={item === "Overview" ? "grid" : item === "Repositories" ? "repo" : "file"} /><span>{item}</span>{item === "Repositories" && <span className="nav-count">{repositories.length}</span>}</button>)}
+          {(["Overview", "Repositories", "CI reports", "Investigations"] as Tab[]).map((item) => <button key={item} className={`nav-item ${tab === item ? "active" : ""}`} onClick={() => { setTab(item); setSelectedRepo(null); }}><Icon name={item === "Overview" ? "grid" : item === "Repositories" ? "repo" : item === "Investigations" ? "pulse" : "file"} /><span>{item}</span>{item === "Repositories" && <span className="nav-count">{repositories.length}</span>}</button>)}
         </nav>
         <div className="sidebar-spacer" />
         <div className="quota-card"><div className="quota-title"><span>Investigation quota</span><span className="quota-icon"><Icon name="pulse" size={15} /></span></div><div className="quota-numbers"><strong>{visibleQuota ? `${visibleQuota.availableTokens}/${visibleQuota.capacity}` : quotasLoading ? "…" : "—"}</strong><span>{visibleQuota?.account || "tokens available"}</span></div><div className="quota-track"><span style={{ width: `${visibleQuota ? visibleQuota.availableTokens / visibleQuota.capacity * 100 : 0}%` }} /></div><small>{visibleQuota ? visibleQuota.waitingJobs ? `${visibleQuota.waitingJobs} job${visibleQuota.waitingJobs === 1 ? "" : "s"} waiting for quota` : visibleQuota.nextRefillAt ? `Next token ${new Date(visibleQuota.nextRefillAt).toLocaleString()}` : "Bucket is full" : quotasError || "Quota status unavailable."}</small></div>
@@ -477,6 +545,7 @@ function App() {
           {tab === "Overview" && <Overview user={user} appSlug={appSlug} repositories={repositories} loading={repositoriesLoading} error={repositoriesError} refresh={refreshRepositories} setToast={setToast} setTab={setTab} quotas={quotas} quotasLoading={quotasLoading} quotasError={quotasError} availableQuotaTotal={availableQuotaTotal} quotaCapacityTotal={quotaCapacityTotal} />}
           {tab === "Repositories" && <RepositoriesPage repos={filteredRepositories} selectedRepo={selectedRepo} onSelect={setSelectedRepo} search={search} setSearch={setSearch} runs={activeRuns} runsLoading={Boolean(selectedRepo && workflowLoading[selectedRepo.fullName])} runsError={selectedRepo ? workflowErrors[selectedRepo.fullName] : ""} reloadRuns={() => selectedRepo && void loadRuns(selectedRepo, true)} artifacts={artifacts} artifactLoading={artifactLoading} artifactErrors={artifactErrors} expandedRuns={expandedRuns} onLoadArtifacts={loadArtifacts} onDownload={downloadArtifact} repositoriesError={repositoriesError} loading={repositoriesLoading} setToast={setToast} />}
           {tab === "CI reports" && <ReportsPage repos={repositories} selectedRepo={selectedReportRepo} onSelect={(repo) => setReportRepository(repo.fullName)} runs={selectedReportRepo ? storedReports[selectedReportRepo.fullName] ?? [] : []} runsLoading={Boolean(selectedReportRepo && storedReportsLoading[selectedReportRepo.fullName])} runsError={selectedReportRepo ? storedReportsErrors[selectedReportRepo.fullName] : ""} onRefresh={() => selectedReportRepo && void loadStoredReports(selectedReportRepo, true)} onDownload={downloadJunitReport} setToast={setToast} />}
+          {tab === "Investigations" && <InvestigationsPage repos={repositories} selectedRepo={selectedReportRepo} onSelect={(repo) => setReportRepository(repo.fullName)} reports={selectedReportRepo ? investigations[selectedReportRepo.fullName] ?? [] : []} loading={Boolean(selectedReportRepo && investigationsLoading[selectedReportRepo.fullName])} error={selectedReportRepo ? investigationsErrors[selectedReportRepo.fullName] : ""} onRefresh={() => selectedReportRepo && void loadInvestigations(selectedReportRepo, true)} />}
         </div>
       </main>
       {toast && <div className="toast"><span className="toast-check"><Icon name="check" size={14} /></span>{toast}</div>}
@@ -593,6 +662,74 @@ function ReportsPage({ repos, selectedRepo, onSelect, runs, runsLoading, runsErr
       </section>
     </>}
     <div className="report-note"><span className="note-icon">i</span><span><strong>Your workflow must upload JUnit XML</strong><small>GitHub does not generate JUnit reports automatically. Configure a test reporter and upload its XML file as a workflow artifact.</small></span><button onClick={() => setToast("See the README for a sample GitHub Actions JUnit artifact workflow.")}>Setup info <Icon name="external" size={13} /></button></div>
+  </>;
+}
+
+function InvestigationsPage({ repos, selectedRepo, onSelect, reports, loading, error, onRefresh }: {
+  repos: Repository[];
+  selectedRepo: Repository | null;
+  onSelect: (repo: Repository) => void;
+  reports: InvestigationReport[];
+  loading: boolean;
+  error: string;
+  onRefresh: () => void;
+}) {
+  const confirmedCount = reports.filter((report) => report.confidence === "confirmed").length;
+  const flakyCount = reports.filter((report) => report.outcome === "flaky").length;
+  const needsReviewCount = reports.filter((report) =>
+    report.outcome === "failing" && report.confidence === "suspected").length;
+  return <>
+    <div className="page-heading"><div><div className="date-line">CONTROLLED RERUNS <span className="heading-dot" /> FAILURE EVIDENCE</div><h1>Investigation results</h1><p>Verdicts use only passes and failures matching the original CI signature.</p></div><button className="outline-button" disabled={!selectedRepo} onClick={onRefresh}><Icon name="refresh" size={15} /> Refresh</button></div>
+    <div className="reports-summary investigation-summary">
+      <div className="reports-summary-icon"><Icon name="pulse" size={20} /></div>
+      <div><strong>Repository rerun campaigns</strong><p>Resource-limited and unrelated failures are excluded from verdict evidence.</p></div>
+      <div className="reports-summary-total"><b>{flakyCount}</b><span>confirmed flaky</span></div>
+      <div className="reports-summary-total"><b>{needsReviewCount}</b><span>failing · suspected</span></div>
+      <div className="reports-summary-total"><b>{confirmedCount}</b><span>confirmed results</span></div>
+    </div>
+    {!repos.length ? <section className="panel"><EmptyState title="No repositories installed" message="Install Reruno and select repositories to view their investigation results." /></section> : <>
+      <div className="repo-page-toolbar">
+        <label className="report-repo-picker"><span>Repository</span><select aria-label="Select repository" value={selectedRepo?.fullName ?? ""} onChange={(event) => { const repo = repos.find((item) => item.fullName === event.target.value); if (repo) onSelect(repo); }}>{repos.map((repo) => <option key={repo.id} value={repo.fullName}>{repo.fullName}</option>)}</select></label>
+        <span className="repo-total">{reports.length} campaigns · latest 50</span>
+      </div>
+      <section className="panel investigation-panel">
+        <div className="panel-heading"><div><h2>{selectedRepo?.fullName ?? "Investigation campaigns"}</h2><p>Failure clusters and controlled-perturbation evidence</p></div>{selectedRepo && <a className="text-button" href={`${selectedRepo.htmlUrl}/actions`} target="_blank" rel="noreferrer">Open Actions <Icon name="external" size={14} /></a>}</div>
+        {loading ? <LoadingInline label="Loading rerun investigation results…" /> : error ? <ErrorInline message={error} /> : reports.length ? <div className="investigation-list">{reports.map((report) => {
+          const outcomeLabel = report.outcome === "not_reproduced"
+            ? "Not reproduced"
+            : report.outcome ? report.outcome.replace(/_/g, " ") : "In progress";
+          const confidenceLabel = report.confidence ? `${report.confidence} evidence` : `Stage: ${report.stage.replace(/_/g, " ")}`;
+          const armRuns = report.diagnosisEvidence?.armRuns;
+          const armReproducedRuns = report.diagnosisEvidence?.armReproducedRuns;
+          return <article className="investigation-card" key={report.packetId}>
+            <div className="investigation-card-heading">
+              <div><h3>{report.testName}</h3><div className="junit-run-meta"><span>{report.workflowName || `Run #${report.runId}`}</span><code>{report.commitSha.slice(0, 7)}</code><span>{formatRelativeTime(report.updatedAt || report.createdAt)}</span></div></div>
+              <span className={`status-badge ${report.outcome ?? "investigating"}`}><i />{outcomeLabel}{report.confidence === "suspected" ? " · suspected" : ""}</span>
+            </div>
+            <div className="investigation-stats">
+              <span><strong>{report.validRuns}</strong><small>Valid runs</small></span>
+              <span><strong>{report.passedRuns}</strong><small>Passed</small></span>
+              <span className="failed"><strong>{report.reproducedRuns}</strong><small>Matching failures</small></span>
+              <span><strong>{report.resourceLimitedRuns}</strong><small>Limit kills excluded</small></span>
+            </div>
+            <p className="investigation-reason"><strong>{confidenceLabel}</strong> · {report.outcomeReason?.replace(/_/g, " ") || "Campaign is still collecting evidence."}</p>
+            {(report.confirmedCause || report.suspectedCause) && <div className={`cause-result ${report.confirmedCause ? "confirmed" : ""}`}>
+              <Icon name={report.confirmedCause ? "check" : "pulse"} size={15} />
+              <span><strong>{report.confirmedCause ? "Confirmed cause" : "Suspected cause"}</strong><small>{report.confirmedCause || report.suspectedCause}</small></span>
+              {typeof armRuns === "number" && <small className="cause-evidence">{String(armReproducedRuns)}/{armRuns} matching failures under perturbation</small>}
+            </div>}
+            {report.failureClusters.length > 0 && <section className="failure-clusters" aria-label="Matching failure clusters">
+              <h4>Matching failure clusters</h4>
+              {report.failureClusters.map((cluster) => <details className="failure-cluster" key={cluster.signatureHash}>
+                <summary><span><strong>{cluster.type || "Test failure"}: {cluster.message}</strong><small>{cluster.occurrences} matching occurrence{cluster.occurrences === 1 ? "" : "s"}</small></span><Icon name="chevron" size={14} /></summary>
+                {cluster.stackTrace ? <pre>{cluster.stackTrace}</pre> : <p>No stack trace was included in the captured test output.</p>}
+              </details>)}
+            </section>}
+            {report.runUrl && <a className="investigation-run-link" href={report.runUrl} target="_blank" rel="noreferrer">View original workflow run <Icon name="external" size={12} /></a>}
+          </article>;
+        })}</div> : <EmptyState title="No rerun campaigns yet" message="Campaign results appear here after an investigation job is admitted and rerun." />}
+      </section>
+    </>}
   </>;
 }
 

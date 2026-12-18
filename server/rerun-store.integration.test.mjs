@@ -16,6 +16,7 @@ test("PostgreSQL rerun leases exclude concurrent workers and allow expired-lease
   const repositoryId = crypto.randomInt(200_000_000_000, 300_000_000_000);
   const runId = crypto.randomInt(300_000_000_000, 400_000_000_000);
   const packetId = crypto.randomUUID();
+  const unmatchedPacketId = crypto.randomUUID();
   const banditPacketId = crypto.randomUUID();
   const testKey = crypto.randomBytes(12).toString("hex");
   let now = new Date("2026-01-01T00:00:00.000Z");
@@ -67,6 +68,7 @@ test("PostgreSQL rerun leases exclude concurrent workers and allow expired-lease
       packet_id: packetId,
       repo_id: String(repositoryId),
       run_id: String(runId),
+      run_attempt: 1,
       test_id: testKey,
     };
     await pool.query(
@@ -115,6 +117,12 @@ test("PostgreSQL rerun leases exclude concurrent workers and allow expired-lease
       durationMs: 125,
       outputExcerpt: "1 test passed",
       reproducedOriginalFailure: true,
+      failureEvidence: {
+        signatureHash: "f".repeat(64),
+        type: "AssertionError",
+        message: "expected 2 to equal 3",
+        stackTrace: "at test (test.js:12:8)",
+      },
     });
 
     const third = await rerunStore.tryStartLease(packetId, "worker-three", 1000);
@@ -152,6 +160,38 @@ test("PostgreSQL rerun leases exclude concurrent workers and allow expired-lease
       baseline_attempts: 1,
       extended_baseline_attempts: 1,
     });
+    const campaignReports = await rerunStore.listCampaignReports({
+      repositoryFullName: "owner/repo",
+      installationIds: [installationId],
+    });
+    const persistedReport = campaignReports.find((item) => item.packetId === packetId);
+    assert.equal(persistedReport.outcome, "flaky");
+    assert.equal(persistedReport.failureClusters[0].occurrences, 1);
+    assert.equal(persistedReport.failureClusters[0].stackTrace, "at test (test.js:12:8)");
+
+    const unmatchedPacket = { ...packet, packet_id: unmatchedPacketId };
+    await pool.query(
+      `INSERT INTO investigation_jobs (
+        packet_id, installation_id, packet, probability, model_version, priority, status
+      ) VALUES ($1, $2, $3::jsonb, 0.9, 'test-model', 100, 'queued')`,
+      [unmatchedPacketId, installationId, JSON.stringify(unmatchedPacket)],
+    );
+    const unmatchedBaseline = await rerunStore.tryStartLease(
+      unmatchedPacketId,
+      "unmatched-worker",
+      1000,
+    );
+    const unmatchedCompletion = await rerunStore.completeExecution({
+      executionId: unmatchedBaseline.executionId,
+      packetId: unmatchedPacketId,
+      workerId: "unmatched-worker",
+      status: "failed",
+      exitCode: 1,
+      durationMs: 120,
+      outputExcerpt: "TypeError: unrelated failure",
+      reproducedOriginalFailure: false,
+    });
+    assert.equal(unmatchedCompletion.campaignStage, "perturbation");
 
     const banditPacket = { ...packet, packet_id: banditPacketId };
     await pool.query(
@@ -198,6 +238,12 @@ test("PostgreSQL rerun leases exclude concurrent workers and allow expired-lease
       durationMs: 120,
       outputExcerpt: "AssertionError: expected 2 to equal 3",
       reproducedOriginalFailure: true,
+      failureEvidence: {
+        signatureHash: "f".repeat(64),
+        type: "AssertionError",
+        message: "expected 2 to equal 3",
+        stackTrace: "at test (test.js:12:8)",
+      },
     });
     const perturbationTwo = await rerunStore.tryStartLease(
       banditPacketId,
@@ -229,9 +275,9 @@ test("PostgreSQL rerun leases exclude concurrent workers and allow expired-lease
     assert.deepEqual(arms.rows.map((row) => row.perturbation_arm), [firstArm, secondArm]);
   } finally {
     if (schemaReady) {
-      await pool.query("DELETE FROM rerun_campaigns WHERE packet_id = ANY($1::uuid[])", [[packetId, banditPacketId]]);
-      await pool.query("DELETE FROM rerun_executions WHERE packet_id = ANY($1::uuid[])", [[packetId, banditPacketId]]);
-      await pool.query("DELETE FROM investigation_jobs WHERE packet_id = ANY($1::uuid[])", [[packetId, banditPacketId]]);
+      await pool.query("DELETE FROM rerun_campaigns WHERE packet_id = ANY($1::uuid[])", [[packetId, unmatchedPacketId, banditPacketId]]);
+      await pool.query("DELETE FROM rerun_executions WHERE packet_id = ANY($1::uuid[])", [[packetId, unmatchedPacketId, banditPacketId]]);
+      await pool.query("DELETE FROM investigation_jobs WHERE packet_id = ANY($1::uuid[])", [[packetId, unmatchedPacketId, banditPacketId]]);
       if (workflowRunId) await pool.query("DELETE FROM workflow_runs WHERE id = $1", [workflowRunId]);
       await pool.query("DELETE FROM investigation_quota_buckets WHERE installation_id = $1", [installationId]);
     }

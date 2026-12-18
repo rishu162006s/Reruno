@@ -386,7 +386,24 @@ test("CI report endpoints return authorized run summaries and the stored XML fil
       return { fileName: "../../junit.xml", xmlContent };
     },
   };
-  const agent = supertest.agent(makeApp({ fetchImpl, reportStore }));
+  const rerunStore = {
+    async listCampaignReports(options) {
+      calls.push({ method: "investigations", options });
+      return [{
+        packetId: "packet-1",
+        outcome: "flaky",
+        confidence: "confirmed",
+        reproducedRuns: 2,
+        passedRuns: 3,
+        failureClusters: [{
+          message: "expected 2 to equal 3",
+          stackTrace: "at test (test.js:1:2)",
+          occurrences: 2,
+        }],
+      }];
+    },
+  };
+  const agent = supertest.agent(makeApp({ fetchImpl, reportStore, rerunStore }));
   const authorize = await agent.get("/api/auth/github").expect(302);
   const state = new URL(authorize.headers.location).searchParams.get("state");
   await agent.get("/api/auth/github/callback").query({ code: "mock-code", state }).expect(302);
@@ -403,18 +420,35 @@ test("CI report endpoints return authorized run summaries and the stored XML fil
       limit: 20,
     },
   });
+  const investigations = await agent
+    .get("/api/repositories/rishu162006s/reruno/investigations")
+    .expect(200);
+  assert.equal(investigations.body.reports[0].outcome, "flaky");
+  assert.equal(investigations.body.reports[0].failureClusters[0].occurrences, 2);
+  assert.deepEqual(calls[1], {
+    method: "investigations",
+    options: {
+      repositoryFullName: "rishu162006s/reruno",
+      installationIds: [7],
+      limit: 50,
+    },
+  });
 
   const inaccessible = await agent.get("/api/repositories/other-owner/private/ci-reports").expect(200);
   assert.deepEqual(inaccessible.body, { runs: [] });
+  const inaccessibleInvestigations = await agent
+    .get("/api/repositories/other-owner/private/investigations")
+    .expect(200);
+  assert.deepEqual(inaccessibleInvestigations.body, { reports: [] });
   await agent.get("/api/repositories/other-owner/private/ci-reports/8001/42/download").expect(404);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
 
   const download = await agent.get("/api/repositories/rishu162006s/reruno/ci-reports/8001/42/download")
     .expect(200)
     .expect("Content-Type", /application\/xml/)
     .expect("Content-Disposition", /attachment; filename="junit\.xml"/);
   assert.equal(download.text, xmlContent);
-  assert.deepEqual(calls[1].options.installationIds, [7]);
+  assert.deepEqual(calls[2].options.installationIds, [7]);
 });
 
 test("workflow_run webhook verifies HMAC and hands normalized run metadata to the backend", async () => {

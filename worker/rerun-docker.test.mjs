@@ -98,6 +98,8 @@ function createDockerMock({
           await assert.rejects(access(path.join(context, ".dockerignore")));
           await assert.rejects(access(path.join(context, ".secrets")));
           assert.equal(await readFile(path.join(context, "package.json"), "utf8").then(JSON.parse).then((pkg) => pkg.name), "fixture");
+          assert.match(await readFile(path.join(context, "Dockerfile"), "utf8"), /reruno-timer-delay\.cjs/);
+          assert.match(await readFile(path.join(context, ".reruno-timer-delay.cjs"), "utf8"), /RERUNO_TIMER_DELAY_MS/);
         }
         builtImages.add(tag);
         return { exitCode: 0, stdout: "built\n", stderr: "", timedOut: false };
@@ -148,6 +150,7 @@ test("checks out the exact commit, caches images, and runs tests without network
     assert.equal(metadata.nodeVersion, "v20.0.0");
     assert.ok(prepared.availablePerturbationArms.includes("concurrency_serial"));
     assert.ok(prepared.availablePerturbationArms.includes("order_shuffled"));
+    assert.ok(prepared.availablePerturbationArms.includes("timer_delay"));
     const timezoneConfig = executor.configure(prepared, "timezone_pacific");
     assert.equal(timezoneConfig.environment.TZ, "America/Los_Angeles");
     assert.equal(timezoneConfig.readOnlyRootFilesystem, true);
@@ -157,6 +160,9 @@ test("checks out the exact commit, caches images, and runs tests without network
     const shuffledConfig = executor.configure(prepared, "order_shuffled");
     assert.ok(shuffledConfig.testArgs.includes("--sequence.shuffle"));
     assert.ok(shuffledConfig.testArgs.includes("--sequence.seed=1"));
+    const timerConfig = executor.configure(prepared, "timer_delay");
+    assert.equal(timerConfig.environment.RERUNO_TIMER_DELAY_MS, "50");
+    assert.equal(timerConfig.environment.NODE_OPTIONS, "--require=/opt/reruno-timer-delay.cjs");
     const outcome = await executor.execute(prepared);
     assert.equal(outcome.status, "passed");
     assert.equal(outcome.exitCode, 0);
@@ -257,6 +263,8 @@ test("records whether a failed attempt reproduced the original JUnit message", a
     const outcome = await executor.execute(prepared);
     assert.equal(outcome.status, "failed");
     assert.equal(outcome.reproducedOriginalFailure, true);
+    assert.match(outcome.failureEvidence.signatureHash, /^[a-f0-9]{64}$/);
+    assert.equal(outcome.failureEvidence.message, "expected 2 to equal 3");
   } finally {
     await executor.cleanup(prepared);
     await rm(root, { recursive: true, force: true });
