@@ -499,7 +499,7 @@ test("authenticated repository owners can request and cache a cited local explan
   const response = await agent.post(
     `/api/repositories/rishu162006s/reruno/investigations/${packetId}/explanation`,
   ).send({}).expect(200);
-  assert.equal(response.body.source, "huggingface");
+  assert.equal(response.body.source, "gemini");
   assert.deepEqual(response.body.explanation.evidenceCited, ["stack-1"]);
   assert.equal(response.body.tokenEstimate, 52);
   assert.equal(stored.length, 1);
@@ -509,6 +509,96 @@ test("authenticated repository owners can request and cache a cited local explan
     `/api/repositories/other-owner/private/investigations/${packetId}/explanation`,
   ).send({}).expect(404);
   assert.equal(stored.length, 1);
+});
+
+test("creates an issue only from a cached validated explanation for an authorized flaky campaign", async () => {
+  const { fetchImpl } = makeFetch();
+  const packetId = "d9428888-122b-5aa9-8c28-9a9e3b03b6d3";
+  let cachedExplanation = null;
+  let issueInput;
+  const campaign = {
+    packetId,
+    testName: "timer test",
+    outcome: "flaky",
+    outcomeReason: "mixed_matching_failures_and_passes",
+    confidence: "confirmed",
+    suspectedCause: null,
+    confirmedCause: "timer_delay",
+    validRuns: 5,
+    passedRuns: 3,
+    reproducedRuns: 2,
+    runId: "8001",
+    commitSha: "a".repeat(40),
+    failureClusters: [{ signatureHash: "failure-1", message: "callback not called", stackTrace: "at test.js:8" }],
+  };
+  const explanationStore = {
+    async collect() { return { evidence: { testName: "timer test" }, evidenceIds: ["stack-1"] }; },
+    async getCached() { return cachedExplanation; },
+    async saveExplanation(_packetId, _evidenceHash, explanation) { cachedExplanation = explanation; },
+  };
+  const app = makeApp({
+    fetchImpl,
+    rerunStore: { async listCampaignReports() { return [campaign]; } },
+    explanationStore,
+    explain: async () => ({
+      causeCategory: "timing",
+      explanation: "A timer delay sometimes lets the callback miss the assertion window.",
+      evidenceCited: ["stack-1"],
+      suggestedFix: "Wait for the callback condition instead of a fixed delay.",
+      confidence: "confirmed",
+    }),
+    createInvestigationIssue: async (input) => {
+      issueInput = input;
+      return {
+        status: "created",
+        issueHash: "b".repeat(64),
+        issueNumber: 23,
+        issueUrl: "https://github.test/rishu162006s/reruno/issues/23",
+        message: "Created GitHub issue #23 for timer test.",
+      };
+    },
+  });
+  const agent = supertest.agent(app);
+  const authorize = await agent.get("/api/auth/github").expect(302);
+  const state = new URL(authorize.headers.location).searchParams.get("state");
+  await agent.get("/api/auth/github/callback").query({ code: "mock-code", state }).expect(302);
+  await agent.post(`/api/repositories/rishu162006s/reruno/investigations/${packetId}/explanation`)
+    .send({}).expect(200);
+
+  const created = await agent.post(`/api/repositories/rishu162006s/reruno/investigations/${packetId}/issue`)
+    .send({}).expect(201);
+  assert.equal(created.body.status, "created");
+  assert.equal(created.body.issueNumber, 23);
+  assert.equal(issueInput.repositoryFullName, "rishu162006s/reruno");
+  assert.equal(issueInput.userId, 33);
+  assert.equal(issueInput.accessToken, "server-only-token");
+  assert.equal(issueInput.explanation.suggestedFix, "Wait for the callback condition instead of a fixed delay.");
+
+  await agent.post(`/api/repositories/other-owner/private/investigations/${packetId}/issue`)
+    .send({}).expect(404);
+});
+
+test("issue creation rejects campaigns that are not flaky", async () => {
+  const { fetchImpl } = makeFetch();
+  const packetId = "d9428888-122b-5aa9-8c28-9a9e3b03b6d3";
+  let issueCalls = 0;
+  const agent = supertest.agent(makeApp({
+    fetchImpl,
+    rerunStore: { async listCampaignReports() { return [{ packetId, outcome: "failing" }]; } },
+    explanationStore: {
+      async collect() { throw new Error("should not collect evidence"); },
+      async getCached() { return null; },
+      async saveExplanation() {},
+    },
+    createInvestigationIssue: async () => { issueCalls += 1; },
+  }));
+  const authorize = await agent.get("/api/auth/github").expect(302);
+  const state = new URL(authorize.headers.location).searchParams.get("state");
+  await agent.get("/api/auth/github/callback").query({ code: "mock-code", state }).expect(302);
+  const response = await agent.post(`/api/repositories/rishu162006s/reruno/investigations/${packetId}/issue`)
+    .send({}).expect(409);
+  assert.match(response.body.error, /only be created for a flaky investigation/);
+  assert.equal(issueCalls, 0);
 });
 
 test("workflow_run webhook verifies HMAC and hands normalized run metadata to the backend", async () => {

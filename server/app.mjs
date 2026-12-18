@@ -37,11 +37,33 @@ export function validateConfig(config) {
   }
 }
 
+export function createSessionMiddleware({ config, sessionStore } = {}) {
+  return session({
+    name: "reruno.sid",
+    secret: config.sessionSecret,
+    resave: false,
+    saveUninitialized: false,
+    ...(sessionStore ? { store: sessionStore } : {}),
+    cookie: {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: config.nodeEnv === "production",
+      maxAge: 8 * 60 * 60 * 1000,
+    },
+  });
+}
+
 function safeEqual(left, right) {
   if (typeof left !== "string" || typeof right !== "string") return false;
   const leftBuffer = Buffer.from(left);
   const rightBuffer = Buffer.from(right);
   return leftBuffer.length === rightBuffer.length && crypto.timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+function hashExplanationEvidence(collected) {
+  return crypto.createHash("sha256")
+    .update(JSON.stringify({ evidence: collected.evidence, evidenceIds: collected.evidenceIds }))
+    .digest("hex");
 }
 
 function getNextPage(linkHeader, currentUrl) {
@@ -61,10 +83,12 @@ export function createApp({
   config,
   fetchImpl = globalThis.fetch,
   sessionStore,
+  sessionMiddleware: sharedSessionMiddleware,
   reportStore,
   quotaStore,
   rerunStore,
   explanationStore,
+  createInvestigationIssue,
   explain,
   logger = console,
   onWorkflowRun,
@@ -96,6 +120,9 @@ export function createApp({
   if (explain !== undefined && typeof explain !== "function") {
     throw new Error("The local explanation model client must be a function.");
   }
+  if (createInvestigationIssue !== undefined && typeof createInvestigationIssue !== "function") {
+    throw new Error("The GitHub investigation issue service must be a function.");
+  }
   const app = express();
   const apiBase = config.apiBase ?? "https://api.github.com";
   const oauthBase = config.oauthBase ?? "https://github.com";
@@ -107,19 +134,7 @@ export function createApp({
       req.rawBody = Buffer.from(rawBody);
     },
   }));
-  app.use(session({
-    name: "reruno.sid",
-    secret: config.sessionSecret,
-    resave: false,
-    saveUninitialized: false,
-    ...(sessionStore ? { store: sessionStore } : {}),
-    cookie: {
-      httpOnly: true,
-      sameSite: "lax",
-      secure: config.nodeEnv === "production",
-      maxAge: 8 * 60 * 60 * 1000,
-    },
-  }));
+  app.use(sharedSessionMiddleware ?? createSessionMiddleware({ config, sessionStore }));
 
   async function githubRequest(pathOrUrl, token, options = {}) {
     const url = pathOrUrl instanceof URL ? pathOrUrl : new URL(pathOrUrl, apiBase);
@@ -637,9 +652,7 @@ export function createApp({
         reproducedRuns: report.reproducedRuns,
       };
       const collected = await explanationStore.collect(req.params.packetId, campaign);
-      const evidenceHash = crypto.createHash("sha256")
-        .update(JSON.stringify({ evidence: collected.evidence, evidenceIds: collected.evidenceIds }))
-        .digest("hex");
+      const evidenceHash = hashExplanationEvidence(collected);
       const cached = await explanationStore.getCached(req.params.packetId, evidenceHash);
       if (cached) {
         return res.json({ explanation: cached, source: "cache", evidenceHash });
@@ -655,11 +668,11 @@ export function createApp({
           evidenceIds: collected.evidenceIds,
           confidence: campaign.confidence,
         }), collected.evidenceIds, campaign.confidence);
-        source = "huggingface";
+        source = "gemini";
         await explanationStore.saveExplanation(req.params.packetId, evidenceHash, explanation);
       } catch (error) {
         logger.error(JSON.stringify({
-          message: "huggingface_explanation_model_unavailable",
+          message: "gemini_explanation_model_unavailable",
           packetId: req.params.packetId,
           error: error.name,
         }));
@@ -681,6 +694,73 @@ export function createApp({
       } else if (!Number.isInteger(error.status) || error.status >= 500) {
         error.status = 503;
         error.publicMessage = "Investigation explanation is temporarily unavailable.";
+      }
+      next(error);
+    }
+  });
+
+  app.post("/api/repositories/:owner/:repo/investigations/:packetId/issue", requireAuthentication, validRepositoryParams, async (req, res, next) => {
+    if (!rerunStore || !explanationStore || !createInvestigationIssue) {
+      return res.status(503).json({ error: "GitHub investigation issue creation is unavailable." });
+    }
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(req.params.packetId)) {
+      return res.status(400).json({ error: "Invalid investigation packet ID." });
+    }
+    const fullName = `${req.params.owner}/${req.params.repo}`;
+    try {
+      const installationIds = await getVisibleRepositoryInstallations(req, fullName);
+      if (!installationIds.length) return res.status(404).json({ error: "Investigation not found." });
+      const reports = await rerunStore.listCampaignReports({
+        repositoryFullName: fullName,
+        installationIds,
+        limit: 50,
+      });
+      const report = reports.find((item) => item.packetId === req.params.packetId);
+      if (!report) return res.status(404).json({ error: "Investigation not found." });
+      if (report.outcome !== "flaky") {
+        return res.status(409).json({ error: "A GitHub issue can only be created for a flaky investigation." });
+      }
+
+      const campaign = {
+        testName: report.testName,
+        outcome: report.outcome,
+        outcomeReason: report.outcomeReason,
+        confidence: report.confidence,
+        suspectedCause: report.suspectedCause,
+        confirmedCause: report.confirmedCause,
+        validRuns: report.validRuns,
+        passedRuns: report.passedRuns,
+        reproducedRuns: report.reproducedRuns,
+      };
+      const collected = await explanationStore.collect(req.params.packetId, campaign);
+      const evidenceHash = hashExplanationEvidence(collected);
+      const cachedExplanation = await explanationStore.getCached(req.params.packetId, evidenceHash);
+      if (!cachedExplanation) {
+        return res.status(409).json({ error: "Generate and validate the Gemini explanation before creating its GitHub issue." });
+      }
+      const explanation = validateLocalExplanation(
+        cachedExplanation,
+        collected.evidenceIds,
+        report.confidence,
+      );
+      const issue = await createInvestigationIssue({
+        accessToken: await getSessionToken(req),
+        userId: req.session.githubUser.id,
+        repositoryFullName: fullName,
+        report,
+        explanation,
+      });
+      const statusCode = issue.status === "created" ? 201 : issue.status === "in_progress" ? 202 : 200;
+      res.status(statusCode).json(issue);
+    } catch (error) {
+      if (error.message === "No rerun evidence is available for this investigation.") {
+        error.status = 409;
+        error.publicMessage = "Rerun evidence is not available for this investigation yet.";
+      } else if (error.status === 403) {
+        error.publicMessage = "GitHub denied issue creation. Confirm the app has Issues: write permission and is installed on this repository.";
+      } else if (!Number.isInteger(error.status) || error.status >= 500) {
+        error.status = 503;
+        error.publicMessage = "GitHub issue creation is temporarily unavailable.";
       }
       next(error);
     }

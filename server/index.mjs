@@ -3,8 +3,10 @@ import { Queue } from "bullmq";
 import { MongoClient } from "mongodb";
 import IORedis from "ioredis";
 import pg from "pg";
-import { createApp, validateConfig } from "./app.mjs";
+import { createApp, createSessionMiddleware, validateConfig } from "./app.mjs";
 import { createExplanationEvidenceStore } from "./explanation-evidence.ts";
+import { createGitHubIssueService } from "./github-issue.mjs";
+import { createIssueSocketServer } from "./issue-socket.mjs";
 import { createLocalExplanationClient } from "./local-explanation.mjs";
 import { enqueueWorkflowRun } from "./ingest-queue.mjs";
 import { createReportStore, initializeReportSchema } from "./report-store.mjs";
@@ -58,26 +60,39 @@ queueConnection.on("error", (error) => console.error("Ingest queue Redis error:"
 await queueConnection.ping();
 const ingestQueue = new Queue("ingest", { connection: queueConnection });
 
+const [{ createClient }, { RedisStore }] = await Promise.all([
+  import("redis"),
+  import("connect-redis"),
+]);
+const issueRedisPublisher = createClient({ url: redisUrl });
+const issueRedisSubscriber = issueRedisPublisher.duplicate();
+issueRedisPublisher.on("error", (error) => console.error("Issue event Redis publisher error:", error.message));
+issueRedisSubscriber.on("error", (error) => console.error("Issue event Redis subscriber error:", error.message));
+await Promise.all([issueRedisPublisher.connect(), issueRedisSubscriber.connect()]);
+
 let sessionRedisClient;
 let sessionStore;
 if (config.nodeEnv === "production") {
-  const [{ createClient }, { RedisStore }] = await Promise.all([
-    import("redis"),
-    import("connect-redis"),
-  ]);
   sessionRedisClient = createClient({ url: redisUrl });
   sessionRedisClient.on("error", (error) => console.error("OAuth session Redis error:", error.message));
   await sessionRedisClient.connect();
   sessionStore = new RedisStore({ client: sessionRedisClient, prefix: "reruno:sessions:" });
 }
 
+const sessionMiddleware = createSessionMiddleware({ config, sessionStore });
+const createInvestigationIssue = createGitHubIssueService({
+  redisClient: issueRedisPublisher,
+  apiBase: config.apiBase,
+});
 const app = createApp({
   config,
   sessionStore,
+  sessionMiddleware,
   reportStore,
   quotaStore,
   rerunStore,
   explanationStore,
+  createInvestigationIssue,
   explain: createLocalExplanationClient({
     endpointUrl: process.env.LOCAL_EXPLANATION_URL ?? "http://127.0.0.1:8001/explain",
   }),
@@ -88,11 +103,19 @@ const port = Number(process.env.API_PORT ?? 3001);
 const server = app.listen(port, () => {
   console.log(`Reruno API listening on http://localhost:${port}`);
 });
+const issueSockets = createIssueSocketServer({
+  httpServer: server,
+  sessionMiddleware,
+  redisSubscriber: issueRedisSubscriber,
+});
+await issueSockets.ready;
 
 async function shutdown() {
-  await new Promise((resolve) => server.close(resolve));
+  await new Promise((resolve) => issueSockets.io.close(resolve));
   await ingestQueue.close();
   await queueConnection.quit();
+  await issueRedisSubscriber.quit();
+  await issueRedisPublisher.quit();
   await mongoClient.close();
   if (sessionRedisClient?.isOpen) await sessionRedisClient.quit();
   await databasePool.end();

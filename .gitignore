@@ -11,6 +11,7 @@ test-results/
 !/reruno_model_files/app.py
 !/reruno_model_files/requirements.txt
 !/reruno_model_files/explanation-*.py
+!/reruno_model_files/explanation_*.py
 !/reruno_model_files/test_explanation_*.py
 !/reruno_model_files/explanation-requirements.txt
 !/reruno_model_files/test-requirements.txt

@@ -11,6 +11,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_live_github_issue_test:
+        description: Create and close one uniquely named test issue using the configured GitHub test token and repository
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -75,6 +80,13 @@ jobs:
         run: python -m pip install --disable-pip-version-check -r reruno_model_files/test-requirements.txt
       - name: Run Gemini explanation and schema tests
         run: python -m unittest reruno_model_files.test_explanation_logic
+      - name: Run live GitHub issue API test
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_live_github_issue_test }}
+        env:
+          GITHUB_ISSUE_TEST_TOKEN: ${{ secrets.GITHUB_ISSUE_TEST_TOKEN }}
+          GITHUB_ISSUE_TEST_REPOSITORY: ${{ vars.GITHUB_ISSUE_TEST_REPOSITORY }}
+          RERUNO_RUN_LIVE_GITHUB_ISSUE_TEST: "1"
+        run: node --test server/github-issue.live.test.mjs
       - name: Install Gemini LangChain integration
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_live_gemini_test }}
         run: python -m pip install --disable-pip-version-check -r reruno_model_files/explanation-requirements.txt

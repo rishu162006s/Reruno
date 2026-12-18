@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { io } from "socket.io-client";
 
 type Tab = "Overview" | "Repositories" | "CI reports" | "Investigations";
 
@@ -150,10 +151,20 @@ type ExplanationResult = {
 
 type ExplanationResponse = {
   explanation: ExplanationResult;
-  source: "huggingface" | "template" | "cache";
+  source: "gemini" | "template" | "cache";
   warning?: string;
   evidenceHash: string;
   tokenEstimate?: number;
+};
+
+type InvestigationIssueStatus = {
+  status: "created" | "existing" | "in_progress" | "failed";
+  message: string;
+  issueHash?: string;
+  issueNumber?: number;
+  issueUrl?: string;
+  packetId: string;
+  repositoryFullName: string;
 };
 
 type ApiError = Error & { status?: number };
@@ -312,6 +323,9 @@ function App() {
   const [explanations, setExplanations] = useState<Record<string, ExplanationResponse>>({});
   const [explanationLoading, setExplanationLoading] = useState<Record<string, boolean>>({});
   const [explanationErrors, setExplanationErrors] = useState<Record<string, string>>({});
+  const [issueStatuses, setIssueStatuses] = useState<Record<string, InvestigationIssueStatus>>({});
+  const [issueLoading, setIssueLoading] = useState<Record<string, boolean>>({});
+  const [issueErrors, setIssueErrors] = useState<Record<string, string>>({});
   const [toast, setToast] = useState("");
 
   const refreshQuotas = useCallback(async () => {
@@ -393,6 +407,17 @@ function App() {
     const timer = window.setInterval(() => void refreshQuotas(), 30_000);
     return () => window.clearInterval(timer);
   }, [user, refreshQuotas]);
+
+  useEffect(() => {
+    if (!user) return;
+    const socket = io({ path: "/socket.io", withCredentials: true });
+    socket.on("investigation:issue-status", (event: InvestigationIssueStatus) => {
+      setIssueStatuses((current) => ({ ...current, [event.packetId]: event }));
+      setIssueErrors((current) => ({ ...current, [event.packetId]: "" }));
+      setToast(event.message);
+    });
+    return () => { socket.disconnect(); };
+  }, [user]);
 
   const loadRuns = useCallback(async (repo: Repository, force = false) => {
     if (!force && (workflowRuns[repo.fullName] || workflowLoading[repo.fullName])) return;
@@ -480,6 +505,32 @@ function App() {
     }
   }, []);
 
+  const createInvestigationIssue = useCallback(async (packetId: string) => {
+    const [owner, repo] = reportRepository.split("/");
+    if (!owner || !repo) return;
+    setIssueLoading((current) => ({ ...current, [packetId]: true }));
+    setIssueErrors((current) => ({ ...current, [packetId]: "" }));
+    try {
+      const result = await apiRequest<InvestigationIssueStatus>(
+        `/api/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/investigations/${encodeURIComponent(packetId)}/issue`,
+        { method: "POST", body: "{}" },
+      );
+      setIssueStatuses((current) => ({ ...current, [packetId]: result }));
+      setIssueErrors((current) => ({ ...current, [packetId]: "" }));
+      if (result.status === "failed") setIssueErrors((current) => ({ ...current, [packetId]: result.message }));
+      else setToast(result.message);
+    } catch (error) {
+      const apiError = error as ApiError;
+      if (apiError.status === 401) {
+        setAuthError("Your GitHub session expired. Please sign in again.");
+        setUser(null);
+      }
+      setIssueErrors((current) => ({ ...current, [packetId]: apiError.message }));
+    } finally {
+      setIssueLoading((current) => ({ ...current, [packetId]: false }));
+    }
+  }, [reportRepository]);
+
   useEffect(() => {
     if (tab === "CI reports" && reportRepository) {
       const repo = repositories.find((item) => item.fullName === reportRepository);
@@ -509,6 +560,8 @@ function App() {
       setWorkflowRuns({});
       setStoredReports({});
       setInvestigations({});
+      setExplanations({});
+      setIssueStatuses({});
     } catch (error) {
       setToast((error as Error).message);
     }
@@ -585,7 +638,7 @@ function App() {
           {tab === "Overview" && <Overview user={user} appSlug={appSlug} repositories={repositories} loading={repositoriesLoading} error={repositoriesError} refresh={refreshRepositories} setToast={setToast} setTab={setTab} quotas={quotas} quotasLoading={quotasLoading} quotasError={quotasError} availableQuotaTotal={availableQuotaTotal} quotaCapacityTotal={quotaCapacityTotal} />}
           {tab === "Repositories" && <RepositoriesPage repos={filteredRepositories} selectedRepo={selectedRepo} onSelect={setSelectedRepo} search={search} setSearch={setSearch} runs={activeRuns} runsLoading={Boolean(selectedRepo && workflowLoading[selectedRepo.fullName])} runsError={selectedRepo ? workflowErrors[selectedRepo.fullName] : ""} reloadRuns={() => selectedRepo && void loadRuns(selectedRepo, true)} artifacts={artifacts} artifactLoading={artifactLoading} artifactErrors={artifactErrors} expandedRuns={expandedRuns} onLoadArtifacts={loadArtifacts} onDownload={downloadArtifact} repositoriesError={repositoriesError} loading={repositoriesLoading} setToast={setToast} />}
           {tab === "CI reports" && <ReportsPage repos={repositories} selectedRepo={selectedReportRepo} onSelect={(repo) => setReportRepository(repo.fullName)} runs={selectedReportRepo ? storedReports[selectedReportRepo.fullName] ?? [] : []} runsLoading={Boolean(selectedReportRepo && storedReportsLoading[selectedReportRepo.fullName])} runsError={selectedReportRepo ? storedReportsErrors[selectedReportRepo.fullName] : ""} onRefresh={() => selectedReportRepo && void loadStoredReports(selectedReportRepo, true)} onDownload={downloadJunitReport} setToast={setToast} />}
-          {tab === "Investigations" && <InvestigationsPage repos={repositories} selectedRepo={selectedReportRepo} onSelect={(repo) => setReportRepository(repo.fullName)} reports={selectedReportRepo ? investigations[selectedReportRepo.fullName] ?? [] : []} loading={Boolean(selectedReportRepo && investigationsLoading[selectedReportRepo.fullName])} error={selectedReportRepo ? investigationsErrors[selectedReportRepo.fullName] : ""} onRefresh={() => selectedReportRepo && void loadInvestigations(selectedReportRepo, true)} explanations={explanations} explanationLoading={explanationLoading} explanationErrors={explanationErrors} onExplain={(packetId) => selectedReportRepo && void loadExplanation(selectedReportRepo, packetId)} />}
+          {tab === "Investigations" && <InvestigationsPage repos={repositories} selectedRepo={selectedReportRepo} onSelect={(repo) => setReportRepository(repo.fullName)} reports={selectedReportRepo ? investigations[selectedReportRepo.fullName] ?? [] : []} loading={Boolean(selectedReportRepo && investigationsLoading[selectedReportRepo.fullName])} error={selectedReportRepo ? investigationsErrors[selectedReportRepo.fullName] : ""} onRefresh={() => selectedReportRepo && void loadInvestigations(selectedReportRepo, true)} explanations={explanations} explanationLoading={explanationLoading} explanationErrors={explanationErrors} onExplain={(packetId) => selectedReportRepo && void loadExplanation(selectedReportRepo, packetId)} issueStatuses={issueStatuses} issueLoading={issueLoading} issueErrors={issueErrors} onCreateIssue={(packetId) => void createInvestigationIssue(packetId)} />}
         </div>
       </main>
       {toast && <div className="toast"><span className="toast-check"><Icon name="check" size={14} /></span>{toast}</div>}
@@ -717,6 +770,10 @@ function InvestigationsPage({
   explanationLoading,
   explanationErrors,
   onExplain,
+  issueStatuses,
+  issueLoading,
+  issueErrors,
+  onCreateIssue,
 }: {
   repos: Repository[];
   selectedRepo: Repository | null;
@@ -729,6 +786,10 @@ function InvestigationsPage({
   explanationLoading: Record<string, boolean>;
   explanationErrors: Record<string, string>;
   onExplain: (packetId: string) => void;
+  issueStatuses: Record<string, InvestigationIssueStatus>;
+  issueLoading: Record<string, boolean>;
+  issueErrors: Record<string, string>;
+  onCreateIssue: (packetId: string) => void;
 }) {
   const confirmedCount = reports.filter((report) => report.confidence === "confirmed").length;
   const flakyCount = reports.filter((report) => report.outcome === "flaky").length;
@@ -787,7 +848,7 @@ function InvestigationsPage({
                 disabled={Boolean(explanationLoading[report.packetId])}
                 onClick={() => onExplain(report.packetId)}
               >
-                {explanationLoading[report.packetId] ? "Generating locally…" : "Explain evidence"}
+                {explanationLoading[report.packetId] ? "Generating explanation…" : "Explain evidence"}
               </button>
               {explanationErrors[report.packetId] && <span className="explanation-error">{explanationErrors[report.packetId]}</span>}
             </div>}
@@ -800,6 +861,13 @@ function InvestigationsPage({
               <p><strong>Suggested fix:</strong> {explanations[report.packetId].explanation.suggestedFix}</p>
               <small>Evidence: {explanations[report.packetId].explanation.evidenceCited.join(", ")}</small>
               {explanations[report.packetId].warning && <small className="explanation-warning">{explanations[report.packetId].warning}</small>}
+              {report.outcome === "flaky" && explanations[report.packetId].source !== "template" && <div className="issue-actions">
+                <button className="outline-button" disabled={Boolean(issueLoading[report.packetId]) || issueStatuses[report.packetId]?.status === "created"} onClick={() => onCreateIssue(report.packetId)}>
+                  {issueLoading[report.packetId] ? "Creating issue…" : issueStatuses[report.packetId]?.status === "created" ? `Issue #${issueStatuses[report.packetId].issueNumber} created` : issueStatuses[report.packetId]?.status === "existing" ? "Matching issue found" : "Create GitHub issue"}
+                </button>
+                {issueStatuses[report.packetId]?.issueUrl && <a className="text-button" href={issueStatuses[report.packetId].issueUrl} target="_blank" rel="noreferrer">Open issue <Icon name="external" size={13} /></a>}
+                {(issueErrors[report.packetId] || issueStatuses[report.packetId]?.message) && <small role="status">{issueErrors[report.packetId] || issueStatuses[report.packetId]?.message}</small>}
+              </div>}
             </section>}
             {report.runUrl && <a className="investigation-run-link" href={report.runUrl} target="_blank" rel="noreferrer">View original workflow run <Icon name="external" size={12} /></a>}
           </article>;

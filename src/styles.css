@@ -613,6 +613,8 @@ tbody tr:last-child td { border-bottom: 0; }
 .investigation-explanation p strong { color: #666174; }
 .investigation-explanation > small { display: block; margin-top: 7px; color: #8d899d; font-size: 7px; overflow-wrap: anywhere; }
 .investigation-explanation .explanation-warning { color: #956b34; }
+.issue-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.issue-actions small { color: #7b7788; font-size: 8px; }
 @media (max-width: 800px) {
   .readiness-content { grid-template-columns: 20px 1fr; }
   .readiness-content .text-button { grid-column: 2; justify-self: start; }
