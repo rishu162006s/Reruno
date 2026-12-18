@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { normalizeFailureSignature } from "../server/failure-signature.mjs";
+
+export { normalizeFailureSignature } from "../server/failure-signature.mjs";
 
 const HISTORY_LIMIT = 20;
 const MIN_OBSERVATIONS = 5;
@@ -24,19 +27,6 @@ function outcomeFlags(observation) {
       (observation.status === "passed" || observation.status === "mixed"),
     skipped: observation.hasSkipped ?? observation.status === "skipped",
   };
-}
-
-function normalizeFailureSignature(sample) {
-  const fields = [sample.type, sample.message, sample.details]
-    .filter((value) => typeof value === "string" && value.trim())
-    .map((value) => value
-      .toLowerCase()
-      .replace(/(?:[a-z]:)?[\\/][^\s():]+/gi, "<path>")
-      .replace(/:\d+(?::\d+)?\b/g, ":<line>")
-      .replace(/\b0x[0-9a-f]+\b/gi, "<address>")
-      .replace(/\s+/g, " ")
-      .trim());
-  return fields.length ? fields.join("|") : null;
 }
 
 function round(value) {

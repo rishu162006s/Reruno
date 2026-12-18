@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { getInstallationToken } from "./github-app-auth.mjs";
 import { inspectNpmProject, resolveNodeImage } from "./npm-rerun-project.mjs";
+import { matchesOriginalFailure } from "../server/failure-signature.mjs";
 
-const OUTPUT_LIMIT = 48 * 1024;
+const OUTPUT_LIMIT = 128 * 1024;
 const SHA_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+const RESOURCE_LIMIT_PATTERN = /resource temporarily unavailable|eagain|too many processes|pids limit|cannot fork/i;
 
 function appendTail(current, value) {
   const next = current + value;
@@ -32,6 +34,8 @@ export function runCommand(command, args, {
     const startedAt = Date.now();
     let stdout = "";
     let stderr = "";
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let timedOut = false;
     let aborted = false;
     let settled = false;
@@ -73,8 +77,16 @@ export function runCommand(command, args, {
       return;
     }
     signal?.addEventListener("abort", abort, { once: true });
-    child.stdout.on("data", (chunk) => { stdout = appendTail(stdout, chunk.toString()); });
-    child.stderr.on("data", (chunk) => { stderr = appendTail(stderr, chunk.toString()); });
+    child.stdout.on("data", (chunk) => {
+      const value = chunk.toString();
+      stdoutTruncated ||= stdout.length + value.length > OUTPUT_LIMIT;
+      stdout = appendTail(stdout, value);
+    });
+    child.stderr.on("data", (chunk) => {
+      const value = chunk.toString();
+      stderrTruncated ||= stderr.length + value.length > OUTPUT_LIMIT;
+      stderr = appendTail(stderr, value);
+    });
     child.on("error", (error) => finish(error));
     child.on("close", (code) => {
       if (aborted) {
@@ -87,6 +99,8 @@ export function runCommand(command, args, {
         exitCode: timedOut ? null : code,
         stdout,
         stderr,
+        stdoutTruncated,
+        stderrTruncated,
         timedOut,
         durationMs: Date.now() - startedAt,
       });
@@ -187,7 +201,7 @@ export async function createDockerRerunExecutor({
     const prefix = `reruno-${packetId.replace(/-/g, "")}-attempt-`;
     const result = await runCommandImpl(
       dockerCommand,
-      ["ps", "--quiet", "--filter", `name=${prefix}`],
+      ["ps", "--all", "--quiet", "--filter", `name=${prefix}`],
       { signal, timeoutMs: 30_000 },
     );
     if (result.exitCode !== 0) throw commandFailure("docker ps", result);
@@ -379,6 +393,21 @@ export async function createDockerRerunExecutor({
         if (build.exitCode !== 0) throw commandFailure("rerun image build", build);
       }
 
+      const baseCpu = Number(cpuLimit);
+      const availablePerturbationArms = [
+        ...(Math.max(0.25, baseCpu / 2) !== baseCpu ? ["cpu_low"] : []),
+        ...(Math.min(8, baseCpu * 1.5) !== baseCpu ? ["cpu_high"] : []),
+        "timezone_utc",
+        "timezone_pacific",
+        ...(testCommand.runner === "vitest" ||
+          testCommand.runner === "jest" ||
+          testCommand.runner === "node-test"
+          ? ["concurrency_serial", "concurrency_parallel"]
+          : []),
+        ...(testCommand.runner === "vitest" || testCommand.runner === "jest"
+          ? ["order_shuffled"]
+          : []),
+      ];
       prepared = {
         temporaryRoot,
         imageName: runImage,
@@ -386,9 +415,13 @@ export async function createDockerRerunExecutor({
         repositoryFullName,
         commitSha: context.commitSha,
         testName: context.testName,
+        attemptNumber: context.attemptNumber,
         testArgs: testCommand.args,
+        testRunner: testCommand.runner,
+        failureSamples: context.failureSamples ?? [],
         testCommand: `npm ${testCommand.args.join(" ")}`,
         testScope: testCommand.scope,
+        availablePerturbationArms,
         metadata: {
           repositoryFullName,
           commitSha: context.commitSha,
@@ -412,27 +445,91 @@ export async function createDockerRerunExecutor({
     }
   }
 
-  async function execute(prepared, { signal } = {}) {
+  function configure(prepared, perturbationArm = null) {
+    let runCpuLimit = cpuLimit;
+    let environment = {};
+    let testArgs = prepared.testArgs;
+    if (perturbationArm === "cpu_low") {
+      runCpuLimit = String(Math.max(0.25, Number(cpuLimit) / 2));
+    } else if (perturbationArm === "cpu_high") {
+      runCpuLimit = String(Math.min(8, Number(cpuLimit) * 1.5));
+    } else if (perturbationArm === "timezone_utc") {
+      environment = { TZ: "UTC", LANG: "C.UTF-8", LC_ALL: "C.UTF-8" };
+    } else if (perturbationArm === "timezone_pacific") {
+      environment = {
+        TZ: "America/Los_Angeles",
+        LANG: "en_US.UTF-8",
+        LC_ALL: "en_US.UTF-8",
+      };
+    } else if (perturbationArm === "concurrency_serial" ||
+        perturbationArm === "concurrency_parallel") {
+      const concurrency = perturbationArm === "concurrency_serial" ? 1 : 4;
+      testArgs = prepared.testArgs.filter((argument) =>
+        argument !== "--runInBand" &&
+        !argument.startsWith("--test-concurrency=") &&
+        argument !== "--maxWorkers",
+      );
+      if (prepared.testRunner === "node-test") {
+        testArgs.push(`--test-concurrency=${concurrency}`);
+      } else {
+        testArgs.push("--maxWorkers", String(concurrency));
+      }
+    } else if (perturbationArm === "order_shuffled") {
+      const seed = prepared.attemptNumber;
+      if (prepared.testRunner === "vitest") {
+        testArgs = [...prepared.testArgs, "--sequence.shuffle", `--sequence.seed=${seed}`];
+      } else if (prepared.testRunner === "jest") {
+        testArgs = [
+          ...prepared.testArgs.filter((argument) => argument !== "--runInBand"),
+          "--randomize",
+          `--seed=${seed}`,
+        ];
+      } else {
+        throw new Error("The selected test runner does not support test-order perturbation.");
+      }
+    } else if (perturbationArm !== null) {
+      throw new Error(`Unsupported rerun perturbation arm: ${perturbationArm}.`);
+    }
+
+    return {
+      perturbationArm,
+      cpuLimit: runCpuLimit,
+      environment,
+      testArgs,
+      testCommand: `npm ${testArgs.join(" ")}`,
+      memoryLimit,
+      pidsLimit,
+      network: "none",
+      readOnlyRootFilesystem: true,
+    };
+  }
+
+  async function execute(prepared, { signal, executionConfig = configure(prepared) } = {}) {
     const args = [
       "run",
-      "--rm",
       "--platform", platform,
       "--name", prepared.containerName,
       "--network", "none",
       "--memory", memoryLimit,
-      "--cpus", cpuLimit,
+      "--memory-swap", memoryLimit,
+      "--cpus", executionConfig.cpuLimit,
       "--pids-limit", String(pidsLimit),
       "--cap-drop", "ALL",
       "--security-opt", "no-new-privileges",
       "--user", "node",
-      "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
+      "--read-only",
+      "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=256m",
       "--workdir", "/workspace",
       "--env", "CI=true",
       "--env", "NODE_ENV=test",
+      "--env", "HOME=/tmp",
+      "--env", "TMPDIR=/tmp",
       "--env", `RERUNO_TEST_NAME=${prepared.testName}`,
+      ...Object.entries(executionConfig.environment)
+        .flatMap(([name, value]) => ["--env", `${name}=${value}`]),
       prepared.imageName,
       "npm",
-      ...prepared.testArgs,
+      ...executionConfig.testArgs,
     ];
     const startedAt = Date.now();
     const result = await runCommandImpl(dockerCommand, args, {
@@ -449,21 +546,90 @@ export async function createDockerRerunExecutor({
         ], { timeoutMs: 10_000 });
       },
     });
-    const outputExcerpt = `${result.stdout}\n${result.stderr}`.trim();
+    const inspection = await runCommandImpl(dockerCommand, [
+      "inspect",
+      "--format={{json .State}}",
+      prepared.containerName,
+    ], { signal, timeoutMs: 30_000 });
+    if (inspection.exitCode !== 0) {
+      const error = commandFailure("docker inspect", inspection);
+      error.code = "RERUN_INFRASTRUCTURE";
+      throw error;
+    }
+    let state;
+    try {
+      state = JSON.parse(inspection.stdout);
+    } catch (error) {
+      const invalidState = new Error("Docker returned invalid container state metadata.");
+      invalidState.code = "RERUN_INFRASTRUCTURE";
+      invalidState.cause = error;
+      throw invalidState;
+    }
+    const logs = await runCommandImpl(dockerCommand, [
+      "logs", "--timestamps", prepared.containerName,
+    ], { signal, timeoutMs: 30_000 });
+    if (logs.exitCode !== 0) {
+      const error = commandFailure("docker logs", logs);
+      error.code = "RERUN_INFRASTRUCTURE";
+      throw error;
+    }
+    const outputExcerpt = `${logs.stdout}\n${logs.stderr}`.trim() ||
+      `${result.stdout}\n${result.stderr}`.trim();
+    const oomKilled = state.OOMKilled === true;
+    const timedOut = result.timedOut === true;
+    const resourceLimited = !oomKilled && !timedOut && result.exitCode !== 0 &&
+      RESOURCE_LIMIT_PATTERN.test(`${outputExcerpt}\n${state.Error ?? ""}`);
+    const status = oomKilled
+      ? "oom_killed"
+      : timedOut
+        ? "timed_out"
+        : resourceLimited
+          ? "resource_limited"
+          : result.exitCode === 0
+            ? "passed"
+            : "failed";
     return {
-      status: result.timedOut ? "timed_out" : result.exitCode === 0 ? "passed" : "failed",
-      exitCode: result.exitCode,
+      status,
+      exitCode: Number.isInteger(state.ExitCode) ? state.ExitCode : result.exitCode,
       durationMs: Date.now() - startedAt,
       outputExcerpt,
-      errorMessage: result.timedOut ? "Rerun exceeded its configured timeout." : null,
+      outputTruncated: logs.stdoutTruncated === true || logs.stderrTruncated === true ||
+        (outputExcerpt === `${result.stdout}\n${result.stderr}`.trim() &&
+          (result.stdoutTruncated === true || result.stderrTruncated === true)),
+      killedByLimit: oomKilled || timedOut || resourceLimited,
+      killReason: oomKilled ? "memory" : timedOut ? "timeout" :
+        resourceLimited ? "process_limit" : null,
+      reproducedOriginalFailure: status === "failed" &&
+        matchesOriginalFailure(outputExcerpt, prepared.failureSamples),
+      executionConfig,
+      testCommand: executionConfig.testCommand,
+      errorMessage: oomKilled
+        ? "The container was killed by the memory limit."
+        : timedOut
+          ? "Rerun exceeded its configured timeout."
+          : resourceLimited
+            ? "The test process was constrained by a process/resource limit."
+            : null,
     };
   }
 
   async function cleanup(prepared) {
-    if (prepared?.temporaryRoot) {
-      await rm(prepared.temporaryRoot, { recursive: true, force: true });
+    try {
+      if (prepared?.containerName) {
+        const result = await runCommandImpl(dockerCommand, [
+          "rm", "--force", prepared.containerName,
+        ], { timeoutMs: 30_000 });
+        if (result.exitCode !== 0 &&
+            !/no such container|cannot remove/i.test(`${result.stdout}\n${result.stderr}`)) {
+          throw commandFailure("docker rm", result);
+        }
+      }
+    } finally {
+      if (prepared?.temporaryRoot) {
+        await rm(prepared.temporaryRoot, { recursive: true, force: true });
+      }
     }
   }
 
-  return { prepare, execute, cleanup };
+  return { prepare, configure, execute, cleanup };
 }

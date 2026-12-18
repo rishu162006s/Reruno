@@ -141,13 +141,35 @@ CREATE INDEX IF NOT EXISTS investigation_jobs_expired_lease_idx
   ON investigation_jobs (lease_expires_at)
   WHERE status = 'leased';
 
+CREATE TABLE IF NOT EXISTS rerun_campaigns (
+  packet_id UUID PRIMARY KEY REFERENCES investigation_jobs(packet_id),
+  stage TEXT NOT NULL CHECK (stage IN ('baseline', 'extended_baseline', 'perturbation', 'completed', 'failed')),
+  baseline_target INTEGER NOT NULL CHECK (baseline_target > 0),
+  extended_baseline_target INTEGER NOT NULL CHECK (extended_baseline_target >= 0),
+  perturbation_target INTEGER NOT NULL CHECK (perturbation_target >= 0),
+  baseline_attempts INTEGER NOT NULL DEFAULT 0 CHECK (baseline_attempts >= 0),
+  baseline_failures INTEGER NOT NULL DEFAULT 0 CHECK (baseline_failures >= 0),
+  extended_baseline_attempts INTEGER NOT NULL DEFAULT 0 CHECK (extended_baseline_attempts >= 0),
+  extended_baseline_failures INTEGER NOT NULL DEFAULT 0 CHECK (extended_baseline_failures >= 0),
+  perturbation_attempts INTEGER NOT NULL DEFAULT 0 CHECK (perturbation_attempts >= 0),
+  original_failure_fingerprint TEXT,
+  outcome TEXT,
+  config JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS rerun_executions (
   id UUID PRIMARY KEY,
   packet_id UUID NOT NULL REFERENCES investigation_jobs(packet_id),
   attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
   worker_id TEXT NOT NULL,
+  stage TEXT NOT NULL DEFAULT 'baseline' CHECK (stage IN ('baseline', 'extended_baseline', 'perturbation')),
+  perturbation_arm TEXT,
+  perturbation_config JSONB,
   status TEXT NOT NULL CHECK (status IN (
-    'running', 'passed', 'failed', 'timed_out', 'setup_failed', 'unsupported', 'abandoned'
+    'running', 'passed', 'failed', 'timed_out', 'oom_killed', 'resource_limited',
+    'infrastructure_failed', 'setup_failed', 'unsupported', 'abandoned'
   )),
   repository_full_name TEXT,
   commit_sha TEXT,
@@ -164,13 +186,37 @@ CREATE TABLE IF NOT EXISTS rerun_executions (
   exit_code INTEGER,
   duration_ms BIGINT CHECK (duration_ms IS NULL OR duration_ms >= 0),
   output_excerpt TEXT,
+  output_truncated BOOLEAN NOT NULL DEFAULT FALSE,
+  killed_by_limit BOOLEAN NOT NULL DEFAULT FALSE,
+  kill_reason TEXT,
+  reproduced_original_failure BOOLEAN,
+  execution_config JSONB,
   error_message TEXT,
   started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   completed_at TIMESTAMPTZ,
   UNIQUE (packet_id, attempt_number)
 );
 
+ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS stage TEXT NOT NULL DEFAULT 'baseline';
+ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS perturbation_arm TEXT;
+ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS perturbation_config JSONB;
+ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS output_truncated BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS killed_by_limit BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS kill_reason TEXT;
+ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS reproduced_original_failure BOOLEAN;
+ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS execution_config JSONB;
 ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS package_json_sha256 TEXT;
+ALTER TABLE rerun_executions DROP CONSTRAINT IF EXISTS rerun_executions_stage_check;
+ALTER TABLE rerun_executions ADD CONSTRAINT rerun_executions_stage_check
+  CHECK (stage IN ('baseline', 'extended_baseline', 'perturbation'));
+ALTER TABLE rerun_executions DROP CONSTRAINT IF EXISTS rerun_executions_status_check;
+ALTER TABLE rerun_executions ADD CONSTRAINT rerun_executions_status_check CHECK (status IN (
+  'running', 'passed', 'failed', 'timed_out', 'oom_killed', 'resource_limited',
+  'infrastructure_failed', 'setup_failed', 'unsupported', 'abandoned'
+));
 
 CREATE INDEX IF NOT EXISTS rerun_executions_packet_started_idx
   ON rerun_executions (packet_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS rerun_executions_campaign_arm_idx
+  ON rerun_executions (packet_id, stage, perturbation_arm)
+  WHERE perturbation_arm IS NOT NULL;

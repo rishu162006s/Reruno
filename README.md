@@ -47,7 +47,7 @@ Suspects are packetized and sent to the separate BullMQ `ml-score` queue, with t
 
 Each GitHub App installation has a capacity of 50 investigation tokens and refills one token every two hours, capped at 50. The ML scorer's scheduler polls every 15 seconds by default (`INVESTIGATION_QUOTA_POLL_INTERVAL_MS`) to refill buckets, promote waiting investigations by probability, and retry queue dispatch from PostgreSQL if a process stopped between reservation and Redis enqueue. The authenticated dashboard shows tokens and waiting investigations per installation and refreshes quota status every 30 seconds. The investigation queue remains priority ordered (lower BullMQ priority number means higher probability).
 
-Run `npm run start:rerun` to start the local rerun worker. It claims each admitted investigation under a PostgreSQL lease, renews the lease while working, and returns expired jobs to the queue for another worker attempt. It shallow-fetches and verifies the recorded commit, records exact npm lockfile dependencies and Node/npm versions, and caches a tenant-scoped dependency image using the lockfile, package manifest, platform, runtime, and immutable base-image digest. Each commit gets a separate source image; test containers run without network access, without mounted host files or GitHub credentials, and with CPU, memory, process, and time limits. The worker currently supports npm projects with `package-lock.json` or `npm-shrinkwrap.json`; package workspaces and private npm registries are not supported in this local version. Use a dedicated machine/VM and do not expose its Docker Engine to untrusted users.
+Run `npm run start:rerun` to start the local rerun worker. It claims each admitted investigation under a PostgreSQL lease, renews the lease while working, and returns expired jobs to the queue for another worker attempt. It shallow-fetches and verifies the recorded commit, records exact npm lockfile dependencies and Node/npm versions, and caches a tenant-scoped dependency image using the lockfile, package manifest, platform, runtime, and immutable base-image digest. A durable campaign runs 50 unchanged attempts; if any test completes with a failure, it allows up to 50 additional unchanged attempts. If none fail, it runs up to 80 perturbation attempts, selecting CPU, timezone/locale, test-concurrency, and supported test-order settings with UCB1. Each attempt uses a fresh container with network disabled, a read-only root filesystem, bounded writable `/tmp`, and CPU, memory, process, and time limits. PostgreSQL records bounded logs, truncation state, exit/duration, OOM/timeout/resource-limit outcomes, the perturbation config, and whether the original JUnit failure message reappeared. The worker currently supports npm projects with `package-lock.json` or `npm-shrinkwrap.json`; package workspaces and private npm registries are not supported in this local version. Use a dedicated machine/VM and do not expose its Docker Engine to untrusted users.
 
 The ML scorer defaults to concurrency 2 and a shared BullMQ rate limit of 30 model requests per 60 seconds. Tune these with `ML_SCORING_CONCURRENCY`, `ML_API_RATE_LIMIT_MAX`, and `ML_API_RATE_LIMIT_DURATION_MS` to match Render capacity. Model failures retry in the scoring queue and do not block CI ingestion. Set `ML_API_TIMEOUT_MS` for the upstream request timeout. Use the same Redis instance for both queues so BullMQ's rate limit and job state are shared across scorer replicas.
 
@@ -62,7 +62,7 @@ npm test
 npm run build
 ```
 
-`npm test` skips the PostgreSQL and Redis integration tests unless `DATABASE_URL` and `REDIS_URL` point to running services. CI starts both services and runs `npm run test:ci`, which uses Node's JUnit reporter and writes `test-results/junit.xml`. Rerun executor unit tests use mocked Git and Docker commands; the PostgreSQL lease-recovery test runs in CI with the database service. To additionally exercise a synthetic repository against the local Docker Engine, run `$env:RERUN_DOCKER_INTEGRATION='1'; node --test worker/rerun-docker.integration.test.mjs` in PowerShell.
+`npm test` skips the PostgreSQL and Redis integration tests unless `DATABASE_URL` and `REDIS_URL` point to running services. CI starts both services and runs `npm run test:ci`, which uses Node's JUnit reporter and writes `test-results/junit.xml`. Rerun executor unit tests use mocked Git and Docker commands; the PostgreSQL lease-recovery and campaign-stage test runs in CI with the database service. To additionally exercise a synthetic repository against the local Docker Engine, run `$env:RERUN_DOCKER_INTEGRATION='1'; node --test worker/rerun-docker.integration.test.mjs` in PowerShell.
 
 With both services available, `server/ingest-e2e.integration.test.mjs` exercises signed webhook attempts through BullMQ, the ingest worker, JUnit parsing, the rule-based suspect detector, PostgreSQL persistence, and XML retrieval. It uses real Redis and PostgreSQL while mocking GitHub's API. `worker/suspect-detector.test.mjs` covers the deterministic thresholds and evidence signals; a real GitHub delivery additionally requires a configured GitHub App and public HTTPS webhook URL.
 
@@ -73,8 +73,8 @@ FlakeHunter is a GitHub App. After it is installed on a repository, it:
 1. Watches CI runs and records every test result.
 2. Uses a cheap historical pre-screen to flag likely suspects and store the evidence.
 3. Rank candidates with the ML classifier and queue quota-approved investigations.
-4. Re-run supported npm tests against the exact commit in a resource-limited local Docker container.
-5. Planned: vary execution conditions and combine rerun evidence into a final verdict.
+4. Re-run supported npm tests against the exact commit through staged, resource-limited local Docker campaigns.
+5. Compare failure output with the original JUnit signature and persist a campaign outcome and per-attempt evidence.
 6. Shows CI reports and current suspect evidence on the dashboard.
 
 The verdict never depends on an LLM. An LLM is optional polish for the written explanation.
@@ -91,7 +91,7 @@ CI finishes -> GitHub webhook (metadata only) -> API verifies and queues
   -> download artifacts -> parse JUnit XML -> persist run and test cases in PostgreSQL
   -> inexpensive historical rules persist suspected tests and evidence
   -> ML ranking -> quota admission -> lease-based local Docker reruns
-  -> planned: rerun statistics confirm or reject flakiness
+  -> staged rerun campaign stores flaky/not-reproduced outcomes
   -> report posted as a GitHub issue and shown on the dashboard
 ```
 
@@ -118,7 +118,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the data model, queues, caching, fail
 .
 ├── server/              Express API, PostgreSQL report store, OAuth and BullMQ
 ├── worker/              Ingestion, scoring, quota scheduling and local rerun workers
-├── db/schema.sql        PostgreSQL workflow, report and test-case schema
+├── db/schema.sql        PostgreSQL workflow, report, campaign and execution schema
 ├── src/                 React dashboard
 ├── .env.example         GitHub App and session configuration template
 ├── ARCHITECTURE.md
@@ -126,7 +126,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the data model, queues, caching, fail
 └── README.md
 ```
 
-Webhook verification, BullMQ delivery, artifact/JUnit ingestion, PostgreSQL persistence, XML downloads, heuristic suspect detection, ML scoring, quota admission, and the local Node/npm Docker rerun worker are implemented. Multi-machine execution, alternate package managers, and rerun-based flaky verdicts remain planned.
+Webhook verification, BullMQ delivery, artifact/JUnit ingestion, PostgreSQL persistence, XML downloads, heuristic suspect detection, ML scoring, quota admission, and staged local Node/npm Docker rerun campaigns are implemented. Campaign outcomes are persisted; dashboard/report integration, multi-machine execution, and alternate package managers remain planned.
 
 ## Local development
 

@@ -37,15 +37,35 @@ test("records exact locked dependency versions from npm lockfile v3", () => {
 test("selects targeted test commands only for recognized test runners", () => {
   assert.deepEqual(
     getNpmTestCommand({ scripts: { test: "vitest run" } }, "suite should pass"),
-    { args: ["test", "--", "--run", "-t", "suite should pass"], scope: "targeted" },
+    { args: ["test", "--", "--run", "-t", "suite should pass"], scope: "targeted", runner: "vitest" },
   );
   assert.deepEqual(
     getNpmTestCommand({ scripts: { test: "jest" } }, "case [1]"),
-    { args: ["test", "--", "--runInBand", "--testNamePattern", "case \\[1\\]"], scope: "targeted" },
+    {
+      args: ["test", "--", "--runInBand", "--testNamePattern", "case \\[1\\]"],
+      scope: "targeted",
+      runner: "jest",
+    },
+  );
+  assert.deepEqual(
+    getNpmTestCommand({ scripts: { test: "node --test" } }, "node test", { concurrency: 4 }),
+    {
+      args: ["test", "--", "--test-name-pattern=node test", "--test-concurrency=4"],
+      scope: "targeted",
+      runner: "node-test",
+    },
+  );
+  assert.deepEqual(
+    getNpmTestCommand({ scripts: { test: "jest" } }, "case", { concurrency: 4 }),
+    {
+      args: ["test", "--", "--maxWorkers", "4", "--testNamePattern", "case"],
+      scope: "targeted",
+      runner: "jest",
+    },
   );
   assert.deepEqual(
     getNpmTestCommand({ scripts: { test: "custom-runner" } }, "case"),
-    { args: ["test"], scope: "full_suite" },
+    { args: ["test"], scope: "full_suite", runner: "unknown" },
   );
 });
 

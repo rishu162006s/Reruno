@@ -77,25 +77,33 @@ function escapeTestPattern(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function getNpmTestCommand(packageJson, testName) {
+export function getNpmTestCommand(packageJson, testName, { concurrency } = {}) {
   const script = packageJson.scripts?.test;
   if (typeof script !== "string" || !script.trim()) {
     throw new Error("The project must define an npm test script.");
   }
   const pattern = escapeTestPattern(testName);
   if (/\bvitest\b/i.test(script)) {
-    return { args: ["test", "--", "--run", "-t", pattern], scope: "targeted" };
+    const args = ["test", "--", "--run", "-t", pattern];
+    if (concurrency) args.push("--maxWorkers", String(concurrency));
+    return { args, scope: "targeted", runner: "vitest" };
   }
   if (/\bjest\b/i.test(script)) {
-    return { args: ["test", "--", "--runInBand", "--testNamePattern", pattern], scope: "targeted" };
+    const args = ["test", "--"];
+    if (concurrency) args.push("--maxWorkers", String(concurrency));
+    else args.push("--runInBand");
+    args.push("--testNamePattern", pattern);
+    return { args, scope: "targeted", runner: "jest" };
   }
   if (/\bmocha\b/i.test(script)) {
-    return { args: ["test", "--", "--grep", pattern], scope: "targeted" };
+    return { args: ["test", "--", "--grep", pattern], scope: "targeted", runner: "mocha" };
   }
   if (/^\s*(?:node|node\.exe)\s+--test\b/i.test(script) && !/[;&|]/.test(script)) {
-    return { args: ["test", "--", `--test-name-pattern=${pattern}`], scope: "targeted" };
+    const args = ["test", "--", `--test-name-pattern=${pattern}`];
+    if (concurrency) args.push(`--test-concurrency=${concurrency}`);
+    return { args, scope: "targeted", runner: "node-test" };
   }
-  return { args: ["test"], scope: "full_suite" };
+  return { args: ["test"], scope: "full_suite", runner: "unknown" };
 }
 
 export async function inspectNpmProject(repositoryPath) {
@@ -134,7 +142,7 @@ export async function inspectNpmProject(repositoryPath) {
     dependencies,
     testScript: packageJson.scripts.test,
     packageJsonSha256: createHash("sha256").update(packageJsonContent).digest("hex"),
-    testCommandFor: (testName) => getNpmTestCommand(packageJson, testName),
+    testCommandFor: (testName, options) => getNpmTestCommand(packageJson, testName, options),
   };
 }
 

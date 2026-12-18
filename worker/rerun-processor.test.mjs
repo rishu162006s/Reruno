@@ -119,6 +119,61 @@ test("persists unsupported projects as terminal rerun outcomes", async () => {
   assert.deepEqual(executorCalls.cleanup, [undefined]);
 });
 
+test("persists the selected UCB1 arm before executing a perturbation", async () => {
+  const calls = { selected: [], config: [], executedWith: null, completion: [] };
+  const { store } = createStore({
+    tryStartLease: async () => ({
+      status: "claimed",
+      executionId: "e27832f2-4ee3-4f82-a4de-3b9ab2057c38",
+      attemptNumber: 51,
+      context: {
+        packetId,
+        stage: "perturbation",
+        originalFailureFingerprint: "a".repeat(64),
+      },
+    }),
+    selectPerturbationArm: async (selection) => {
+      calls.selected.push(selection);
+      return "timezone_utc";
+    },
+    saveExecutionConfig: async (...args) => calls.config.push(args),
+    completeExecution: async (result) => calls.completion.push(result),
+  });
+  const executor = {
+    prepare: async (_context, options) => {
+      await options.onPrepared({ testCommand: "npm test" });
+      return { availablePerturbationArms: ["timezone_utc"] };
+    },
+    configure: (_prepared, arm) => ({
+      perturbationArm: arm,
+      environment: { TZ: "UTC" },
+      testCommand: "npm test -- timezone",
+    }),
+    execute: async (_prepared, options) => {
+      calls.executedWith = options.executionConfig;
+      return {
+        status: "passed",
+        exitCode: 0,
+        durationMs: 100,
+        outputExcerpt: "1 test passed",
+      };
+    },
+    cleanup: async () => {},
+  };
+  const processJob = createRerunProcessor({
+    rerunStore: store,
+    executor,
+    workerId: "worker-bandit",
+    leaseDurationMs: 10_000,
+  });
+
+  await processJob({ data: { packet: { packet_id: packetId } } });
+  assert.equal(calls.selected[0].availableArms[0], "timezone_utc");
+  assert.equal(calls.config[0][2].perturbationArm, "timezone_utc");
+  assert.equal(calls.executedWith.environment.TZ, "UTC");
+  assert.equal(calls.completion[0].status, "passed");
+});
+
 test("aborts without persisting a result if the worker loses its lease", async () => {
   const { store, calls } = createStore({
     tryStartLease: async () => ({

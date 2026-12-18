@@ -3,12 +3,15 @@ import { access, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promise
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createDockerRerunExecutor } from "./rerun-docker.mjs";
+import { createDockerRerunExecutor, runCommand } from "./rerun-docker.mjs";
 
 const commitSha = "a".repeat(40);
 const packetId = "d9428888-122b-5aa9-8c28-9a9e3b03b6d3";
 
-function createDockerMock() {
+function createDockerMock({
+  state = { ExitCode: 0, OOMKilled: false, Error: "" },
+  logs = "1 test passed\n",
+} = {}) {
   const calls = [];
   const builtImages = new Set();
   return {
@@ -45,6 +48,17 @@ function createDockerMock() {
       }
       if (command === "docker" && args[0] === "rm") {
         return { exitCode: 0, stdout: "removed\n", stderr: "", timedOut: false };
+      }
+      if (command === "docker" && args[0] === "inspect") {
+        return {
+          exitCode: 0,
+          stdout: `${JSON.stringify(state)}\n`,
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      if (command === "docker" && args[0] === "logs") {
+        return { exitCode: 0, stdout: logs, stderr: "", timedOut: false };
       }
       if (command === "git" && ["fetch", "checkout"].includes(args[2])) {
         return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
@@ -89,7 +103,7 @@ function createDockerMock() {
         return { exitCode: 0, stdout: "built\n", stderr: "", timedOut: false };
       }
       if (command === "docker" && args[0] === "run") {
-        return { exitCode: 0, stdout: "1 test passed\n", stderr: "", timedOut: false };
+        return { exitCode: state.ExitCode, stdout: logs, stderr: "", timedOut: false };
       }
       if (command === "docker" && args[0] === "pull") {
         return { exitCode: 0, stdout: "pulled\n", stderr: "", timedOut: false };
@@ -132,6 +146,17 @@ test("checks out the exact commit, caches images, and runs tests without network
       { name: "vitest", version: "3.2.4" },
     ]);
     assert.equal(metadata.nodeVersion, "v20.0.0");
+    assert.ok(prepared.availablePerturbationArms.includes("concurrency_serial"));
+    assert.ok(prepared.availablePerturbationArms.includes("order_shuffled"));
+    const timezoneConfig = executor.configure(prepared, "timezone_pacific");
+    assert.equal(timezoneConfig.environment.TZ, "America/Los_Angeles");
+    assert.equal(timezoneConfig.readOnlyRootFilesystem, true);
+    const serialConfig = executor.configure(prepared, "concurrency_serial");
+    assert.ok(serialConfig.testArgs.includes("--maxWorkers"));
+    assert.ok(serialConfig.testArgs.includes("1"));
+    const shuffledConfig = executor.configure(prepared, "order_shuffled");
+    assert.ok(shuffledConfig.testArgs.includes("--sequence.shuffle"));
+    assert.ok(shuffledConfig.testArgs.includes("--sequence.seed=1"));
     const outcome = await executor.execute(prepared);
     assert.equal(outcome.status, "passed");
     assert.equal(outcome.exitCode, 0);
@@ -141,6 +166,10 @@ test("checks out the exact commit, caches images, and runs tests without network
     assert.ok(testArgs.includes("--network"));
     assert.equal(testArgs[testArgs.indexOf("--network") + 1], "none");
     assert.equal(testArgs.includes("--volume"), false);
+    assert.ok(testArgs.includes("--read-only"));
+    assert.equal(testArgs.includes("--rm"), false);
+    assert.equal(testArgs[testArgs.indexOf("--memory-swap") + 1], "2g");
+    assert.ok(testArgs.some((value) => value.startsWith("/tmp:rw,noexec,nosuid,nodev")));
     await executor.cleanup(prepared);
 
     await executor.prepare(context);
@@ -148,6 +177,88 @@ test("checks out the exact commit, caches images, and runs tests without network
       call.command === "docker" && call.args[0] === "build",
     ).length, 2);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("bounds command output and reports whether it was truncated", async () => {
+  const result = await runCommand(process.execPath, [
+    "-e",
+    "process.stdout.write('x'.repeat(140000))",
+  ]);
+  assert.equal(result.stdout.length, 128 * 1024);
+  assert.equal(result.stdoutTruncated, true);
+  assert.equal(result.stderrTruncated, false);
+});
+
+test("records an OOM kill as a sandbox limit outcome rather than a test failure", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "reruno-docker-oom-"));
+  const docker = createDockerMock({
+    state: { ExitCode: 137, OOMKilled: true, Error: "" },
+    logs: "container killed\n",
+  });
+  const executor = await createDockerRerunExecutor({
+    appId: "123",
+    privateKey: "PRIVATE KEY",
+    redisClient: { get: async () => "fake-token", set: async () => {} },
+    workDirectory: root,
+    runCommandImpl: docker.runCommandImpl,
+  });
+  let prepared;
+  try {
+    prepared = await executor.prepare({
+      packetId,
+      attemptNumber: 1,
+      installationId: 456,
+      repositoryFullName: "owner/repository",
+      commitSha,
+      testName: "should be stable",
+    });
+    const outcome = await executor.execute(prepared);
+    assert.equal(outcome.status, "oom_killed");
+    assert.equal(outcome.killedByLimit, true);
+    assert.equal(outcome.killReason, "memory");
+    assert.equal(outcome.reproducedOriginalFailure, false);
+    assert.match(outcome.outputExcerpt, /container killed/);
+  } finally {
+    await executor.cleanup(prepared);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("records whether a failed attempt reproduced the original JUnit message", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "reruno-docker-signature-"));
+  const docker = createDockerMock({
+    state: { ExitCode: 1, OOMKilled: false, Error: "" },
+    logs: "AssertionError: expected 2 to equal 3\n",
+  });
+  const executor = await createDockerRerunExecutor({
+    appId: "123",
+    privateKey: "PRIVATE KEY",
+    redisClient: { get: async () => "fake-token", set: async () => {} },
+    workDirectory: root,
+    runCommandImpl: docker.runCommandImpl,
+  });
+  let prepared;
+  try {
+    prepared = await executor.prepare({
+      packetId,
+      attemptNumber: 1,
+      installationId: 456,
+      repositoryFullName: "owner/repository",
+      commitSha,
+      testName: "should be stable",
+      failureSamples: [{
+        type: "AssertionError",
+        message: "expected 2 to equal 3",
+        details: "AssertionError: expected 2 to equal 3",
+      }],
+    });
+    const outcome = await executor.execute(prepared);
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.reproducedOriginalFailure, true);
+  } finally {
+    await executor.cleanup(prepared);
     await rm(root, { recursive: true, force: true });
   }
 });

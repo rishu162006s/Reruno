@@ -114,20 +114,22 @@ The local v1 worker uses the existing BullMQ `investigate` queue and PostgreSQL 
 1. The worker shallow-fetches the stored commit using a short-lived GitHub App installation token, checks out the exact SHA, and verifies `HEAD`.
 2. The v1 executor supports npm projects with `package-lock.json` or `npm-shrinkwrap.json`. It records every locked dependency version plus the lockfile/manifest hashes and the actual Node/npm versions.
 3. A dependency image is reused by installation, package manifest/lockfile, target platform, exact Node/npm versions, and immutable base-image digest. Each source commit gets a separate test image based on that dependency image.
-4. The test container has no network, host mounts, GitHub token, or extra Linux capabilities; CPU, memory, process count, and run time are bounded. Build/install lifecycle scripts run as a non-root user and do not receive GitHub credentials.
-5. The first implementation runs the targeted test when its runner is recognized, otherwise the package's full test script. Controlled baseline repetitions and perturbations (lower CPU, delayed timers, shuffled order, parallel load) are future work.
-6. Every attempt records its environment, exit code, duration, bounded output excerpt, and terminal status in PostgreSQL.
+4. Each test attempt gets a fresh container with no network, host mounts, GitHub token, or extra Linux capabilities. The root filesystem is read-only, `/tmp` is a bounded tmpfs, and CPU, memory, swap, process count, and run time are bounded. Build/install lifecycle scripts run as a non-root user and do not receive GitHub credentials.
+5. Each investigation persists a campaign: 50 unchanged baseline runs; if a test completes with a failure, up to 50 more unchanged runs; otherwise up to 80 perturbation runs. UCB1 selects among available CPU, timezone/locale, test-concurrency, and supported test-order arms. Test frameworks without a concurrency or shuffle control omit those arms.
+6. Every attempt records its campaign stage, original-failure match, exit code, duration, bounded log tail and truncation flag, resource-kill outcome, and applied perturbation config in PostgreSQL. OOM kills and sandbox timeouts are recorded but excluded from UCB1 rewards.
 
 This is for local end-to-end testing, not a multi-tenant production sandbox. Docker Engine access is effectively host-root access; use a dedicated machine, and revisit stronger isolation, artifact storage, and shared registry/cache design before moving workers to Azure VMs.
 
-### Phase 5: verdict (statistics, never an LLM)
+### Phase 5: campaign outcome (current v1)
 
-- Discard runs killed by sandbox limits (out of memory, timeout). They are infrastructure noise.
-- Keep failures whose normalized signature matches the original failure (strip file paths, line numbers, timestamps and IDs before comparing).
-- Some pass and some fail: **flaky**, reported with the failure rate f/N and a Wilson 95% confidence interval.
-- All fail: **not flaky**, probably a real regression. Confirm by running the parent commit.
+- OOM kills, sandbox timeouts, and process-limit failures are recorded but excluded from reproduced-failure counts and UCB1 rewards.
+- A failed attempt is a reproduction only when normalized output contains the original JUnit failure message/details after path, line-number, and address normalization.
+- Mixed original-signature reproductions and passes produce **flaky**.
+- Original-signature reproductions without a pass produce **consistent_failure**.
+- No original-signature reproduction after valid attempts produces **not_reproduced**; v1 does not calculate confidence intervals.
+- The statistical confidence-bound note below is future design guidance, not a value currently calculated or shown by the worker.
 - None fail: **not reproduced**. With zero failures in N runs, the 95% upper bound on the true failure rate is roughly 3/N, so rare flakes can hide. The report says this plainly.
-- Test not found or command broken: **cannot_run**, which is never counted as "not flaky".
+- Unsupported projects and setup/infrastructure errors are surfaced separately, never counted as "not reproduced".
 
 ### Phase 6: find the cause
 
@@ -158,6 +160,8 @@ The current ingestion path uses the PostgreSQL schema in `db/schema.sql`:
 | `junit_reports` | Artifact identity, XML entry path, SHA-256, original XML, per-file test counts and duration | Unique workflow run, artifact and file; cascade-delete with run |
 | `junit_test_cases` | Suite/class/name, pass/fail/skipped status, test duration and failure/error details | Indexed by report and status; cascade-delete with report |
 | `test_suspect_detections` | Rule-based suspect score and evidence for a test in a workflow run | Unique workflow run and stable test key; cascade-delete with run |
+| `rerun_campaigns` | Durable stage, budgets, source failure fingerprint, counters and final campaign outcome | One campaign per investigation packet |
+| `rerun_executions` | Per-attempt environment, stage, perturbation, logs, exit and sandbox-kill metadata | Unique packet and attempt number |
 
 `workflow_runs` and its report/test-case children are upserted in one transaction. Reprocessing an attempt replaces its prior report rows rather than duplicating counts. PostgreSQL stores the XML so the dashboard can authorize and download the exact ingested report.
 

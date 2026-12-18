@@ -2,6 +2,10 @@ function excerpt(error) {
   return typeof error?.output === "string" ? error.output.slice(-48 * 1024) : "";
 }
 
+function excerptTruncated(error) {
+  return typeof error?.output === "string" && error.output.length > 48 * 1024;
+}
+
 export function createRerunProcessor({
   rerunStore,
   executor,
@@ -51,6 +55,11 @@ export function createRerunProcessor({
     let result;
     try {
       try {
+        if (claim.context.stage && !claim.context.originalFailureFingerprint) {
+          const error = new Error("The source JUnit report has no original failure signature to compare.");
+          error.code = "RERUN_UNSUPPORTED";
+          throw error;
+        }
         prepared = await executor.prepare({
           ...claim.context,
           executionId: claim.executionId,
@@ -68,7 +77,34 @@ export function createRerunProcessor({
           error.name = "AbortError";
           throw error;
         }
-        result = await executor.execute(prepared, { signal: abortController.signal });
+        let perturbationArm = null;
+        if (claim.context.stage === "perturbation") {
+          if (typeof rerunStore.selectPerturbationArm !== "function") {
+            const error = new Error("The rerun store cannot select a persisted perturbation arm.");
+            error.code = "RERUN_UNSUPPORTED";
+            throw error;
+          }
+          perturbationArm = await rerunStore.selectPerturbationArm({
+            executionId: claim.executionId,
+            packetId,
+            workerId,
+            availableArms: prepared.availablePerturbationArms,
+          });
+        }
+        const executionConfig = typeof executor.configure === "function"
+          ? executor.configure(prepared, perturbationArm)
+          : { perturbationArm, testCommand: prepared.testCommand };
+        if (typeof rerunStore.saveExecutionConfig === "function") {
+          await rerunStore.saveExecutionConfig(
+            claim.executionId,
+            workerId,
+            executionConfig,
+          );
+        }
+        result = await executor.execute(prepared, {
+          signal: abortController.signal,
+          executionConfig,
+        });
         if (abortController.signal.aborted) {
           const error = new Error("Rerun lease was lost before result persistence.");
           error.name = "AbortError";
@@ -77,21 +113,26 @@ export function createRerunProcessor({
       } catch (error) {
         if (error.name === "AbortError" || abortController.signal.aborted) throw error;
         result = {
-          status: error.code === "RERUN_UNSUPPORTED" ? "unsupported" : "setup_failed",
+          status: error.code === "RERUN_UNSUPPORTED"
+            ? "unsupported"
+            : error.code === "RERUN_INFRASTRUCTURE"
+              ? "infrastructure_failed"
+              : "setup_failed",
           exitCode: null,
           durationMs: null,
           outputExcerpt: excerpt(error),
+          outputTruncated: excerptTruncated(error),
           errorMessage: error.message,
         };
         logger.error(JSON.stringify({
-          message: "rerun_setup_failed",
+          message: "rerun_attempt_failed",
           packetId,
           executionId: claim.executionId,
           error: error.message,
         }));
       }
 
-      await rerunStore.completeExecution({
+      const completion = await rerunStore.completeExecution({
         executionId: claim.executionId,
         packetId,
         workerId,
@@ -99,6 +140,10 @@ export function createRerunProcessor({
         exitCode: result.exitCode,
         durationMs: result.durationMs,
         outputExcerpt: result.outputExcerpt,
+        outputTruncated: result.outputTruncated,
+        killedByLimit: result.killedByLimit,
+        killReason: result.killReason,
+        reproducedOriginalFailure: result.reproducedOriginalFailure,
         errorMessage: result.errorMessage,
       });
       return {
@@ -106,6 +151,8 @@ export function createRerunProcessor({
         packetId,
         executionId: claim.executionId,
         attemptNumber: claim.attemptNumber,
+        campaignOutcome: completion?.campaignOutcome,
+        campaignStage: completion?.campaignStage,
       };
     } finally {
       clearInterval(heartbeat);
