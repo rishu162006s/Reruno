@@ -2,7 +2,7 @@
 
 Collect GitHub CI history, rank possible flaky-test suspects, and run controlled Node/npm reruns in local Docker containers. The rerun worker is a first local implementation; scaling beyond one machine is deferred.
 
-> **Status:** in development. Progress is tracked in [ROADMAP.md](ROADMAP.md) and the full design is in [ARCHITECTURE.md](ARCHITECTURE.md). "FlakeHunter" is a working name.
+> **Status:** in development. Progress is tracked in [ROADMAP.md](ROADMAP.md) and the full design is in [ARCHITECTURE.md](ARCHITECTURE.md). "Reruno" is a working name.
 
 ## Dashboard and GitHub App setup
 
