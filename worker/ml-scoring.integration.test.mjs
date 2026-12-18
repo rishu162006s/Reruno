@@ -23,6 +23,18 @@ test("rate-limited BullMQ scoring sends predictions into the prioritized investi
   const requestTimes = [];
   const worker = new Worker(scoringName, createMlScoringProcessor({
     investigationQueue,
+    quotaStore: (() => {
+      const jobs = [];
+      return {
+        async reserveOrWait({ packet, prediction }) {
+          jobs.push({ packetId: packet.packet_id, packet, prediction });
+          return { status: "queued", duplicate: false };
+        },
+        async promoteWaiting() { return 0; },
+        async getUndispatched() { return jobs; },
+        async markDispatched() {},
+      };
+    })(),
     apiKey: "test-api-key-".padEnd(40, "x"),
     fetchImpl: async (_url, options) => {
       const packet = JSON.parse(options.body);
@@ -64,13 +76,16 @@ test("rate-limited BullMQ scoring sends predictions into the prioritized investi
       {
         packet_id: crypto.randomUUID(),
         features: { near_timeout: 1 },
+        installationId: 7,
       },
       {
         packet_id: crypto.randomUUID(),
         features: { near_timeout: 0 },
+        installationId: 7,
       },
     ];
-    await Promise.all(packets.map((packet) => enqueueMlScore(scoringQueue, packet)));
+    await Promise.all(packets.map(({ installationId, ...packet }) =>
+      enqueueMlScore(scoringQueue, packet, { installationId })));
     await Promise.race([
       allCompleted,
       new Promise((_resolve, reject) =>

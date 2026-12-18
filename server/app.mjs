@@ -58,6 +58,7 @@ export function createApp({
   fetchImpl = globalThis.fetch,
   sessionStore,
   reportStore,
+  quotaStore,
   onWorkflowRun,
 }) {
   validateConfig(config);
@@ -71,6 +72,9 @@ export function createApp({
       typeof reportStore.listWorkflowReports !== "function" ||
       typeof reportStore.getXmlReport !== "function") {
     throw new Error("A PostgreSQL CI report store is required.");
+  }
+  if (quotaStore && typeof quotaStore.getStatus !== "function") {
+    throw new Error("A PostgreSQL investigation quota store is required.");
   }
   const app = express();
   const apiBase = config.apiBase ?? "https://api.github.com";
@@ -400,6 +404,28 @@ export function createApp({
       });
       res.status(204).end();
     });
+  });
+
+  app.get("/api/quotas", requireAuthentication, async (req, res, next) => {
+    if (!quotaStore) {
+      return res.status(503).json({ error: "Investigation quota tracking is unavailable." });
+    }
+    try {
+      const accessToken = await getSessionToken(req);
+      const installations = await githubCollection(
+        "/user/installations?per_page=100",
+        "installations",
+        accessToken,
+      );
+      const quotas = await Promise.all(installations.map(async (installation) => ({
+        ...await quotaStore.getStatus(installation.id),
+        account: installation.account?.login ?? "",
+        accountType: installation.account?.type ?? "",
+      })));
+      res.json({ quotas });
+    } catch (error) {
+      next(error);
+    }
   });
 
   app.get("/api/repositories", requireAuthentication, async (req, res, next) => {

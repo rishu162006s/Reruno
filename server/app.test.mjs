@@ -197,9 +197,20 @@ function makeFetch() {
   return { fetchImpl, requests };
 }
 
-test("OAuth sign-in exposes installed repositories, Actions, and report artifact downloads", async () => {
+test("OAuth sign-in exposes repositories, quota status, Actions, and report artifact downloads", async () => {
   const { fetchImpl, requests } = makeFetch();
-  const agent = supertest.agent(makeApp({ fetchImpl }));
+  const quotaStore = {
+    async getStatus(installationId) {
+      return {
+        installationId,
+        capacity: 50,
+        availableTokens: installationId === 8 ? 12 : 49,
+        waitingJobs: installationId === 8 ? 3 : 0,
+        nextRefillAt: "2026-01-01T02:00:00.000Z",
+      };
+    },
+  };
+  const agent = supertest.agent(makeApp({ fetchImpl, quotaStore }));
 
   const initialStatus = await agent.get("/api/auth/status").expect(200);
   assert.equal(initialStatus.body.authenticated, false);
@@ -230,6 +241,17 @@ test("OAuth sign-in exposes installed repositories, Actions, and report artifact
   assert.equal(personalRepo.installationAccount, "rishu162006s");
   assert.equal(repositories.body.repositories[2].fullName, "rishu162006s/reruno-dashboard");
 
+  const quotas = await agent.get("/api/quotas").expect(200);
+  assert.deepEqual(quotas.body.quotas.map((quota) => [
+    quota.installationId,
+    quota.account,
+    quota.availableTokens,
+    quota.waitingJobs,
+  ]), [
+    [7, "rishu162006s", 49, 0],
+    [8, "acme", 12, 3],
+  ]);
+
   const runs = await agent.get("/api/repositories/rishu162006s/reruno/actions").expect(200);
   assert.equal(runs.body.runs[0].conclusion, "success");
 
@@ -246,6 +268,7 @@ test("OAuth sign-in exposes installed repositories, Actions, and report artifact
 
   await agent.post("/api/auth/logout").expect(204);
   await agent.get("/api/repositories").expect(401);
+  await agent.get("/api/quotas").expect(401);
   assert.ok(requests.some(({ url }) => url.pathname === "/login/oauth/access_token"));
 });
 

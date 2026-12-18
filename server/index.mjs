@@ -5,6 +5,7 @@ import pg from "pg";
 import { createApp, validateConfig } from "./app.mjs";
 import { enqueueWorkflowRun } from "./ingest-queue.mjs";
 import { createReportStore, initializeReportSchema } from "./report-store.mjs";
+import { createQuotaStore } from "./quota-store.mjs";
 
 const config = {
   clientId: process.env.GITHUB_CLIENT_ID,
@@ -32,6 +33,7 @@ if (!databaseUrl) {
 const databasePool = new pg.Pool({ connectionString: databaseUrl });
 await initializeReportSchema(databasePool);
 const reportStore = createReportStore(databasePool);
+const quotaStore = createQuotaStore(databasePool);
 const queueConnection = new IORedis(redisUrl, {
   maxRetriesPerRequest: null,
   connectTimeout: 10_000,
@@ -58,6 +60,7 @@ const app = createApp({
   config,
   sessionStore,
   reportStore,
+  quotaStore,
   onWorkflowRun: (metadata) => enqueueWorkflowRun(ingestQueue, metadata),
 });
 const port = Number(process.env.API_PORT ?? 3001);

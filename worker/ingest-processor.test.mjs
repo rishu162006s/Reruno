@@ -243,4 +243,5 @@ test("ingest queues only cheap-detector suspects as ML packets with strictly pri
   assert.equal(packets[0][3].default_branch, "main");
   assert.equal(mlJobs[0][0], "score.suspect");
   assert.equal(mlJobs[0][1].packet.packet_id, "d9428888-122b-5aa9-8c28-9a9e3b03b6d2");
+  assert.equal(mlJobs[0][1].installationId, 456);
 });

@@ -97,3 +97,80 @@ CREATE TABLE IF NOT EXISTS test_suspect_detections (
 
 CREATE INDEX IF NOT EXISTS test_suspect_detections_run_score_idx
   ON test_suspect_detections (workflow_run_id, score DESC);
+
+CREATE TABLE IF NOT EXISTS investigation_quota_buckets (
+  installation_id BIGINT PRIMARY KEY,
+  capacity INTEGER NOT NULL DEFAULT 50 CHECK (capacity = 50),
+  available_tokens INTEGER NOT NULL DEFAULT 50 CHECK (available_tokens BETWEEN 0 AND capacity),
+  refill_interval_seconds INTEGER NOT NULL DEFAULT 7200 CHECK (refill_interval_seconds = 7200),
+  last_refill_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS investigation_jobs (
+  packet_id UUID PRIMARY KEY,
+  installation_id BIGINT NOT NULL REFERENCES investigation_quota_buckets(installation_id),
+  packet JSONB NOT NULL,
+  probability DOUBLE PRECISION NOT NULL CHECK (probability BETWEEN 0 AND 1),
+  model_version TEXT NOT NULL,
+  priority INTEGER NOT NULL CHECK (priority BETWEEN 1 AND 1000),
+  status TEXT NOT NULL CHECK (status IN ('waiting_for_quota', 'queued', 'leased', 'completed', 'failed')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  next_refill_at TIMESTAMPTZ,
+  admitted_at TIMESTAMPTZ,
+  dispatched_at TIMESTAMPTZ,
+  lease_owner TEXT,
+  lease_expires_at TIMESTAMPTZ
+);
+
+ALTER TABLE investigation_jobs ADD COLUMN IF NOT EXISTS lease_owner TEXT;
+ALTER TABLE investigation_jobs ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
+ALTER TABLE investigation_jobs DROP CONSTRAINT IF EXISTS investigation_jobs_status_check;
+ALTER TABLE investigation_jobs ADD CONSTRAINT investigation_jobs_status_check
+  CHECK (status IN ('waiting_for_quota', 'queued', 'leased', 'completed', 'failed'));
+
+CREATE INDEX IF NOT EXISTS investigation_jobs_waiting_idx
+  ON investigation_jobs (installation_id, probability DESC, created_at, packet_id)
+  WHERE status = 'waiting_for_quota';
+
+CREATE INDEX IF NOT EXISTS investigation_jobs_dispatch_idx
+  ON investigation_jobs (created_at, packet_id)
+  WHERE status = 'queued' AND dispatched_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS investigation_jobs_expired_lease_idx
+  ON investigation_jobs (lease_expires_at)
+  WHERE status = 'leased';
+
+CREATE TABLE IF NOT EXISTS rerun_executions (
+  id UUID PRIMARY KEY,
+  packet_id UUID NOT NULL REFERENCES investigation_jobs(packet_id),
+  attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+  worker_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN (
+    'running', 'passed', 'failed', 'timed_out', 'setup_failed', 'unsupported', 'abandoned'
+  )),
+  repository_full_name TEXT,
+  commit_sha TEXT,
+  test_name TEXT,
+  test_command TEXT,
+  lockfile_name TEXT,
+  lockfile_sha256 TEXT,
+  package_json_sha256 TEXT,
+  image_cache_key TEXT,
+  dependency_image TEXT,
+  node_version TEXT,
+  npm_version TEXT,
+  dependencies JSONB,
+  exit_code INTEGER,
+  duration_ms BIGINT CHECK (duration_ms IS NULL OR duration_ms >= 0),
+  output_excerpt TEXT,
+  error_message TEXT,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  completed_at TIMESTAMPTZ,
+  UNIQUE (packet_id, attempt_number)
+);
+
+ALTER TABLE rerun_executions ADD COLUMN IF NOT EXISTS package_json_sha256 TEXT;
+
+CREATE INDEX IF NOT EXISTS rerun_executions_packet_started_idx
+  ON rerun_executions (packet_id, started_at DESC);

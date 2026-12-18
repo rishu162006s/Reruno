@@ -174,6 +174,18 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .quota-metric .quota-track > span { background: linear-gradient(90deg, #8772e4, #aa9bf5); }
 .quota-caption { display: flex; justify-content: space-between; margin-top: 5px; color: #aaa9b5; font-size: 7px; }
 .content-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(310px, .92fr); gap: 14px; margin-bottom: 14px; }
+.organization-quotas { padding: 16px 17px; }
+.organization-quota-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 11px; margin-top: 15px; }
+.organization-quota { padding: 13px; border: 1px solid #edecf3; border-radius: 8px; }
+.organization-quota-heading { display: flex; align-items: center; justify-content: space-between; gap: 9px; }
+.organization-quota-heading strong { overflow: hidden; color: #39374d; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.organization-quota-heading span { color: #9291a2; font-size: 8px; }
+.organization-quota-balance { display: flex; align-items: baseline; gap: 6px; margin-top: 12px; }
+.organization-quota-balance strong { color: #39374d; font: 700 20px Manrope, sans-serif; }
+.organization-quota-balance span, .organization-quota > p, .quota-message { color: #9291a2; font-size: 9px; }
+.organization-quota > p { min-height: 18px; margin: 8px 0 0; }
+.quota-message { margin: 18px 0 2px; }
+.quota-message.error { color: #b94d54; }
 .panel { min-width: 0; background: #fff; border: 1px solid #edecf3; border-radius: 9px; box-shadow: 0 2px 7px #25203b04; }
 .activity-panel, .repo-panel { min-height: 274px; padding: 16px 17px; }
 .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; }

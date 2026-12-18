@@ -1,13 +1,15 @@
 const PACKET_JOB_ATTEMPTS = 5;
 
-export async function enqueueMlScore(queue, packet) {
+export async function enqueueMlScore(queue, packet, { installationId } = {}) {
   if (!queue || typeof queue.add !== "function") {
     throw new Error("The ML scoring queue is not available.");
   }
   if (!packet || typeof packet.packet_id !== "string") {
     throw new Error("A validated ML packet is required for scoring.");
   }
-  return queue.add("score.suspect", { packet }, {
+  const data = { packet };
+  if (installationId !== undefined) data.installationId = installationId;
+  return queue.add("score.suspect", data, {
     jobId: packet.packet_id,
     attempts: PACKET_JOB_ATTEMPTS,
     backoff: { type: "exponential", delay: 2000 },

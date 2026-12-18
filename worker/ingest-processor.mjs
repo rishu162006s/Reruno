@@ -146,7 +146,9 @@ export function createIngestProcessor({
             ci_retry_passed: null,
           },
         );
-        await enqueueMlScore(mlScoreQueue, packet);
+        await enqueueMlScore(mlScoreQueue, packet, {
+          installationId: metadata.installationId,
+        });
         packetsQueued += 1;
       }
     }

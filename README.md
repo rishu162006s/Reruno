@@ -1,6 +1,6 @@
 # Reruno
 
-Collect GitHub CI history and flag possible flaky-test suspects with inexpensive, explainable rules. Controlled reruns and ML classification are future stages.
+Collect GitHub CI history, rank possible flaky-test suspects, and run controlled Node/npm reruns in local Docker containers. The rerun worker is a first local implementation; scaling beyond one machine is deferred.
 
 > **Status:** in development. Progress is tracked in [ROADMAP.md](ROADMAP.md) and the full design is in [ARCHITECTURE.md](ARCHITECTURE.md). "FlakeHunter" is a working name.
 
@@ -14,7 +14,7 @@ The dashboard signs users in through the GitHub App OAuth flow. Repository selec
 2. Set its **Callback URL** to `{PUBLIC_APP_URL}/api/auth/github/callback`.
 3. Set its **Setup URL** to `{PUBLIC_APP_URL}/api/github/setup`.
 4. Set `GITHUB_APP_SLUG` to the App's URL slug.
-5. Grant **Actions: read-only** repository permission to display workflow runs and download uploaded artifacts. GitHub's repository metadata permission is required for installed-repository listing.
+5. Grant **Actions: read-only** repository permission to display workflow runs and download uploaded artifacts, and **Contents: read-only** repository permission so the rerun worker can clone the exact commit. GitHub's repository metadata permission is required for installed-repository listing.
 6. Copy the App's client ID, client secret, and numeric App ID into your local `.env`, and save the generated private key as `.secrets/reruno.private-key.pem`. Never put the secret, private key, or OAuth tokens in frontend variables.
 7. Set the GitHub App's **Webhook URL** to `{PUBLIC_APP_URL}/api/github/webhook`, configure a webhook secret, and subscribe to the **Workflow runs** event. Put the exact same secret in `GITHUB_WEBHOOK_SECRET`.
 
@@ -43,11 +43,15 @@ The API verifies `X-Hub-Signature-256` against the exact raw request body and ac
 
 The ingest worker creates a short-lived RS256 GitHub App JWT, exchanges it for an installation token, and caches the token in Redis until shortly before expiry. It downloads workflow artifacts, scans ZIP entries without extracting them to disk, parses JUnit test cases, and stores run metadata, test summaries, individual test outcomes, and the original XML in PostgreSQL. A cheap rule-based pre-screen checks up to 20 observations per test and stores explainable suspect evidence; it does not call an ML model or confirm a test as flaky. Test-order and parallel/sequential signals remain unavailable until controlled reruns record those conditions. The CI reports tab shows summaries, suspect evidence, and XML downloads. Large archives/XML files are skipped at configured safety limits.
 
-Suspects are packetized and sent to the separate BullMQ `ml-score` queue. Start `npm run start:ml-scoring` as a separate process with `MODEL_API_KEY` set to the same secret as the Render model service. The scorer posts packets to `ML_MODEL_API_URL` (defaults to `https://flaky-test-api.onrender.com`) using the `X-API-Key` header, validates the probability response, then adds a deduplicated job to the `investigate` queue. The investigation queue is priority ordered (lower BullMQ priority number means higher probability) and is only a holding queue at this stage; no reruns are started yet.
+Suspects are packetized and sent to the separate BullMQ `ml-score` queue, with the GitHub App installation ID carried outside the unchanged model packet. Start `npm run start:ml-scoring` as a separate process with `MODEL_API_KEY` set to the same secret as the Render model service. The scorer posts packets to `ML_MODEL_API_URL` (defaults to `https://flaky-test-api.onrender.com`) using the `X-API-Key` header and validates the probability response. It reserves one token from that installation's PostgreSQL quota bucket before adding a deduplicated investigation job to `investigate`; exhausted buckets keep jobs durably in `waiting_for_quota`.
+
+Each GitHub App installation has a capacity of 50 investigation tokens and refills one token every two hours, capped at 50. The ML scorer's scheduler polls every 15 seconds by default (`INVESTIGATION_QUOTA_POLL_INTERVAL_MS`) to refill buckets, promote waiting investigations by probability, and retry queue dispatch from PostgreSQL if a process stopped between reservation and Redis enqueue. The authenticated dashboard shows tokens and waiting investigations per installation and refreshes quota status every 30 seconds. The investigation queue remains priority ordered (lower BullMQ priority number means higher probability).
+
+Run `npm run start:rerun` to start the local rerun worker. It claims each admitted investigation under a PostgreSQL lease, renews the lease while working, and returns expired jobs to the queue for another worker attempt. It shallow-fetches and verifies the recorded commit, records exact npm lockfile dependencies and Node/npm versions, and caches a tenant-scoped dependency image using the lockfile, package manifest, platform, runtime, and immutable base-image digest. Each commit gets a separate source image; test containers run without network access, without mounted host files or GitHub credentials, and with CPU, memory, process, and time limits. The worker currently supports npm projects with `package-lock.json` or `npm-shrinkwrap.json`; package workspaces and private npm registries are not supported in this local version. Use a dedicated machine/VM and do not expose its Docker Engine to untrusted users.
 
 The ML scorer defaults to concurrency 2 and a shared BullMQ rate limit of 30 model requests per 60 seconds. Tune these with `ML_SCORING_CONCURRENCY`, `ML_API_RATE_LIMIT_MAX`, and `ML_API_RATE_LIMIT_DURATION_MS` to match Render capacity. Model failures retry in the scoring queue and do not block CI ingestion. Set `ML_API_TIMEOUT_MS` for the upstream request timeout. Use the same Redis instance for both queues so BullMQ's rate limit and job state are shared across scorer replicas.
 
-The included GitHub Actions workflow runs tests, emits/uploads JUnit XML, and builds the dashboard on pushes to `main` and pull requests. Redis and PostgreSQL services run the queue and storage integration tests. Production runs the API, ingestion worker, and ML scoring worker as separate processes (`npm start`, `npm run start:worker`, and `npm run start:ml-scoring`) and requires Redis and PostgreSQL; use a private, non-evicting Redis instance for queue/session state and a separate cache Redis where available.
+The included GitHub Actions workflow runs tests, emits/uploads JUnit XML, and builds the dashboard on pushes to `main` and pull requests. Redis and PostgreSQL services run the queue and storage integration tests. Local operation requires Docker Engine in addition to Redis and PostgreSQL. Run the API, ingestion worker, ML scoring worker, and rerun worker as separate processes (`npm start`, `npm run start:worker`, `npm run start:ml-scoring`, and `npm run start:rerun`); use a private, non-evicting Redis instance for queue/session state and a separate cache Redis where available.
 
 The development server uses in-memory sessions. For production, build the frontend with `npm run build`, then run `npm start`; the API serves the built dashboard. Production must use HTTPS, private Redis, and PostgreSQL configured with `NODE_ENV=production`, `REDIS_URL`, and `DATABASE_URL`.
 
@@ -58,7 +62,7 @@ npm test
 npm run build
 ```
 
-`npm test` skips the PostgreSQL and Redis integration tests unless `DATABASE_URL` and `REDIS_URL` point to running services. CI starts both services and runs `npm run test:ci`, which uses Node's JUnit reporter and writes `test-results/junit.xml`.
+`npm test` skips the PostgreSQL and Redis integration tests unless `DATABASE_URL` and `REDIS_URL` point to running services. CI starts both services and runs `npm run test:ci`, which uses Node's JUnit reporter and writes `test-results/junit.xml`. Rerun executor unit tests use mocked Git and Docker commands; the PostgreSQL lease-recovery test runs in CI with the database service. To additionally exercise a synthetic repository against the local Docker Engine, run `$env:RERUN_DOCKER_INTEGRATION='1'; node --test worker/rerun-docker.integration.test.mjs` in PowerShell.
 
 With both services available, `server/ingest-e2e.integration.test.mjs` exercises signed webhook attempts through BullMQ, the ingest worker, JUnit parsing, the rule-based suspect detector, PostgreSQL persistence, and XML retrieval. It uses real Redis and PostgreSQL while mocking GitHub's API. `worker/suspect-detector.test.mjs` covers the deterministic thresholds and evidence signals; a real GitHub delivery additionally requires a configured GitHub App and public HTTPS webhook URL.
 
@@ -68,9 +72,10 @@ FlakeHunter is a GitHub App. After it is installed on a repository, it:
 
 1. Watches CI runs and records every test result.
 2. Uses a cheap historical pre-screen to flag likely suspects and store the evidence.
-3. Planned: send candidates to a future ML classifier and controlled rerun worker.
-4. Planned: confirm the verdict from reruns and report the likely cause.
-5. Shows CI reports and current suspect evidence on the dashboard.
+3. Rank candidates with the ML classifier and queue quota-approved investigations.
+4. Re-run supported npm tests against the exact commit in a resource-limited local Docker container.
+5. Planned: vary execution conditions and combine rerun evidence into a final verdict.
+6. Shows CI reports and current suspect evidence on the dashboard.
 
 The verdict never depends on an LLM. An LLM is optional polish for the written explanation.
 
@@ -85,8 +90,8 @@ CI finishes -> GitHub webhook (metadata only) -> API verifies and queues
   -> ingest worker exchanges an App JWT for a cached installation token
   -> download artifacts -> parse JUnit XML -> persist run and test cases in PostgreSQL
   -> inexpensive historical rules persist suspected tests and evidence
-  -> planned: ML ranking -> admission gate -> sandboxed reruns
-  -> rerun statistics confirm or reject flakiness
+  -> ML ranking -> quota admission -> lease-based local Docker reruns
+  -> planned: rerun statistics confirm or reject flakiness
   -> report posted as a GitHub issue and shown on the dashboard
 ```
 
@@ -102,7 +107,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the data model, queues, caching, fail
 | Future tenant/investigation data | MongoDB (planned) |
 | Run history (later) | ClickHouse |
 | Logs and artifacts | MinIO (S3 compatible) |
-| Sandboxing | Docker, driven from Node with dockerode |
+| Sandboxing | Local Docker Engine, driven through the Docker CLI |
 | Analysis service | Python, FastAPI, scikit-learn, LangChain (optional explanations) |
 | Dashboard | React, TypeScript |
 | Local infrastructure | Docker Compose |
@@ -112,7 +117,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the data model, queues, caching, fail
 ```
 .
 ├── server/              Express API, PostgreSQL report store, OAuth and BullMQ
-├── worker/              Artifact downloader, JUnit parser and GitHub App token exchange
+├── worker/              Ingestion, scoring, quota scheduling and local rerun workers
 ├── db/schema.sql        PostgreSQL workflow, report and test-case schema
 ├── src/                 React dashboard
 ├── .env.example         GitHub App and session configuration template
@@ -121,11 +126,11 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the data model, queues, caching, fail
 └── README.md
 ```
 
-Webhook verification, BullMQ delivery, artifact/JUnit ingestion, PostgreSQL persistence, and XML downloads are implemented. Flaky-test analysis and rerun workers remain planned components.
+Webhook verification, BullMQ delivery, artifact/JUnit ingestion, PostgreSQL persistence, XML downloads, heuristic suspect detection, ML scoring, quota admission, and the local Node/npm Docker rerun worker are implemented. Multi-machine execution, alternate package managers, and rerun-based flaky verdicts remain planned.
 
 ## Local development
 
-Prerequisites: Node.js 20 or newer, Redis, PostgreSQL, and a configured GitHub App. Follow the [Dashboard and GitHub App setup](#dashboard-and-github-app-setup) section, then run `npm install` and `npm run dev`. Set `DATABASE_URL` in `.env`; the API and worker create the schema on startup.
+Prerequisites: Node.js 20 or newer, Docker Engine, Redis, PostgreSQL, and a configured GitHub App. Follow the [Dashboard and GitHub App setup](#dashboard-and-github-app-setup) section, then run `npm install` and `npm run dev`. Set `DATABASE_URL` in `.env`; the API and workers create the schema on startup.
 
 ## Results
 

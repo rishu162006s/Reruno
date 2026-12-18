@@ -56,7 +56,7 @@ This document describes how FlakeHunter is designed: what each component does, h
 | --- | --- | --- |
 | API server | Node, TypeScript, Express | Receives webhooks, serves dashboard API, GitHub OAuth login, live updates |
 | Ingest worker | Node, BullMQ | Downloads and parses JUnit XML artifacts, stores workflow/test results in PostgreSQL |
-| Rerun worker | Node, BullMQ, dockerode | Clones the commit, builds or reuses an image, runs sandboxed reruns, computes the verdict |
+| Rerun worker | Node, BullMQ, Docker CLI | Leases jobs in PostgreSQL, fetches the exact commit, builds/reuses local npm dependency images, and runs isolated test containers |
 | Explain worker | Node, BullMQ | Takes explain jobs and calls the analysis service over HTTP |
 | Analysis service | Python, FastAPI | Cause classifier, report templates, optional LLM gateway (LangChain) |
 | Dashboard | React, TypeScript | Repos, flaky tests, investigation detail, trends |
@@ -109,12 +109,16 @@ A rejected suspect is recorded with a status (for example `skipped_quota`) so th
 
 ### Phase 4: reproduce
 
-1. A rerun worker takes the investigate job under a lock.
-2. It fetches the commit with the installation token (shallow fetch).
-3. It builds an image from a generated Dockerfile. The cache key is the hash of the lockfile, Node version and base image, so dependencies install once per project state.
-4. A sanity run confirms the test is found and fails the same way.
-5. Reruns happen in stages: a baseline of unchanged runs, then perturbations (lower CPU, delayed timers, shuffled order, parallel load). Later versions use a bandit to pick the next perturbation from past results.
-6. Every run records exit code, duration, whether the container was killed for memory, whether the timeout fired, the failure signature, and a pointer to its log in object storage.
+The local v1 worker uses the existing BullMQ `investigate` queue and PostgreSQL as the lease authority. It renews a per-job lease while checking out and running the test; expired leases are recovered and dispatched as a new queue attempt.
+
+1. The worker shallow-fetches the stored commit using a short-lived GitHub App installation token, checks out the exact SHA, and verifies `HEAD`.
+2. The v1 executor supports npm projects with `package-lock.json` or `npm-shrinkwrap.json`. It records every locked dependency version plus the lockfile/manifest hashes and the actual Node/npm versions.
+3. A dependency image is reused by installation, package manifest/lockfile, target platform, exact Node/npm versions, and immutable base-image digest. Each source commit gets a separate test image based on that dependency image.
+4. The test container has no network, host mounts, GitHub token, or extra Linux capabilities; CPU, memory, process count, and run time are bounded. Build/install lifecycle scripts run as a non-root user and do not receive GitHub credentials.
+5. The first implementation runs the targeted test when its runner is recognized, otherwise the package's full test script. Controlled baseline repetitions and perturbations (lower CPU, delayed timers, shuffled order, parallel load) are future work.
+6. Every attempt records its environment, exit code, duration, bounded output excerpt, and terminal status in PostgreSQL.
+
+This is for local end-to-end testing, not a multi-tenant production sandbox. Docker Engine access is effectively host-root access; use a dedicated machine, and revisit stronger isolation, artifact storage, and shared registry/cache design before moving workers to Azure VMs.
 
 ### Phase 5: verdict (statistics, never an LLM)
 

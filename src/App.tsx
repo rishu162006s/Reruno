@@ -24,6 +24,16 @@ type Repository = {
   installationAccountType: string;
 };
 
+type InstallationQuota = {
+  installationId: number;
+  account: string;
+  accountType: string;
+  capacity: number;
+  availableTokens: number;
+  waitingJobs: number;
+  nextRefillAt: string | null;
+};
+
 type WorkflowRun = {
   id: number;
   name: string;
@@ -228,6 +238,9 @@ function App() {
   const [repositories, setRepositories] = useState<Repository[]>([]);
   const [repositoriesLoading, setRepositoriesLoading] = useState(false);
   const [repositoriesError, setRepositoriesError] = useState("");
+  const [quotas, setQuotas] = useState<InstallationQuota[]>([]);
+  const [quotasLoading, setQuotasLoading] = useState(false);
+  const [quotasError, setQuotasError] = useState("");
   const [search, setSearch] = useState("");
   const [selectedRepo, setSelectedRepo] = useState<Repository | null>(null);
   const [reportRepository, setReportRepository] = useState("");
@@ -243,6 +256,25 @@ function App() {
   const [storedReportsErrors, setStoredReportsErrors] = useState<Record<string, string>>({});
   const [toast, setToast] = useState("");
 
+  const refreshQuotas = useCallback(async () => {
+    setQuotasLoading(true);
+    setQuotasError("");
+    try {
+      const result = await apiRequest<{ quotas: InstallationQuota[] }>("/api/quotas");
+      setQuotas(result.quotas);
+    } catch (error) {
+      const apiError = error as ApiError;
+      setQuotasError(apiError.message);
+      if (apiError.status === 401) {
+        setAuthError("Your GitHub session expired. Please sign in again.");
+        setUser(null);
+        setQuotas([]);
+      }
+    } finally {
+      setQuotasLoading(false);
+    }
+  }, []);
+
   const refreshRepositories = useCallback(async () => {
     setRepositoriesLoading(true);
     setRepositoriesError("");
@@ -250,6 +282,7 @@ function App() {
       const result = await apiRequest<{ repositories: Repository[] }>("/api/repositories");
       setRepositories(result.repositories);
       setReportRepository((current) => current || result.repositories[0]?.fullName || "");
+      void refreshQuotas();
     } catch (error) {
       const apiError = error as ApiError;
       if (apiError.status === 401) {
@@ -261,7 +294,7 @@ function App() {
     } finally {
       setRepositoriesLoading(false);
     }
-  }, []);
+  }, [refreshQuotas]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -296,6 +329,12 @@ function App() {
     const timer = window.setTimeout(() => setToast(""), 2600);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  useEffect(() => {
+    if (!user) return;
+    const timer = window.setInterval(() => void refreshQuotas(), 30_000);
+    return () => window.clearInterval(timer);
+  }, [user, refreshQuotas]);
 
   const loadRuns = useCallback(async (repo: Repository, force = false) => {
     if (!force && (workflowRuns[repo.fullName] || workflowLoading[repo.fullName])) return;
@@ -358,6 +397,8 @@ function App() {
       await apiRequest<void>("/api/auth/logout", { method: "POST" });
       setUser(null);
       setRepositories([]);
+      setQuotas([]);
+      setQuotasError("");
       setWorkflowRuns({});
       setStoredReports({});
     } catch (error) {
@@ -411,6 +452,9 @@ function App() {
   const displayName = user.name || user.login;
   const activeRuns = selectedRepo ? workflowRuns[selectedRepo.fullName] ?? [] : [];
   const selectedReportRepo = repositories.find((repo) => repo.fullName === reportRepository) ?? null;
+  const visibleQuota = quotas.find((quota) => quota.installationId === selectedRepo?.installationId) ?? quotas[0];
+  const availableQuotaTotal = quotas.reduce((total, quota) => total + quota.availableTokens, 0);
+  const quotaCapacityTotal = quotas.reduce((total, quota) => total + quota.capacity, 0);
 
   return (
     <div className="app-shell">
@@ -423,14 +467,14 @@ function App() {
           {(["Overview", "Repositories", "CI reports"] as Tab[]).map((item) => <button key={item} className={`nav-item ${tab === item ? "active" : ""}`} onClick={() => { setTab(item); setSelectedRepo(null); }}><Icon name={item === "Overview" ? "grid" : item === "Repositories" ? "repo" : "file"} /><span>{item}</span>{item === "Repositories" && <span className="nav-count">{repositories.length}</span>}</button>)}
         </nav>
         <div className="sidebar-spacer" />
-        <div className="quota-card"><div className="quota-title"><span>Investigation quota</span><span className="quota-icon"><Icon name="pulse" size={15} /></span></div><div className="quota-numbers"><strong>—</strong><span>available after analysis setup</span></div><div className="quota-track"><span style={{ width: "0%" }} /></div><small>Usage tracking is not configured yet.</small></div>
+        <div className="quota-card"><div className="quota-title"><span>Investigation quota</span><span className="quota-icon"><Icon name="pulse" size={15} /></span></div><div className="quota-numbers"><strong>{visibleQuota ? `${visibleQuota.availableTokens}/${visibleQuota.capacity}` : quotasLoading ? "…" : "—"}</strong><span>{visibleQuota?.account || "tokens available"}</span></div><div className="quota-track"><span style={{ width: `${visibleQuota ? visibleQuota.availableTokens / visibleQuota.capacity * 100 : 0}%` }} /></div><small>{visibleQuota ? visibleQuota.waitingJobs ? `${visibleQuota.waitingJobs} job${visibleQuota.waitingJobs === 1 ? "" : "s"} waiting for quota` : visibleQuota.nextRefillAt ? `Next token ${new Date(visibleQuota.nextRefillAt).toLocaleString()}` : "Bucket is full" : quotasError || "Quota status unavailable."}</small></div>
         <div className="sidebar-bottom"><a className="help-link" href="https://github.com/rishu162006s/Reruno/issues" target="_blank" rel="noreferrer">? <span>Help & support</span><Icon name="external" size={13} /></a><button className="profile-button" onClick={() => void signOut()}><img className="profile-avatar github-avatar" src={user.avatarUrl} alt="" /><span><strong>{user.login}</strong><small>Sign out</small></span><Icon name="logout" size={17} /></button></div>
       </aside>
 
       <main className="main-area">
         <header className="topbar"><div className="breadcrumb"><span>{user.login}</span><Icon name="chevron" size={14} /><strong>{selectedRepo?.name ?? tab}</strong></div><div className="topbar-actions"><span className="topbar-demo live-status"><i /> Live GitHub data</span><button className="icon-button notification-button" aria-label="Refresh repositories" onClick={() => void refreshRepositories()}><Icon name="refresh" size={17} /></button><img className="topbar-avatar github-avatar" src={user.avatarUrl} alt={`${user.login} avatar`} /></div></header>
         <div className="page-content">
-          {tab === "Overview" && <Overview user={user} appSlug={appSlug} repositories={repositories} loading={repositoriesLoading} error={repositoriesError} refresh={refreshRepositories} setToast={setToast} setTab={setTab} />}
+          {tab === "Overview" && <Overview user={user} appSlug={appSlug} repositories={repositories} loading={repositoriesLoading} error={repositoriesError} refresh={refreshRepositories} setToast={setToast} setTab={setTab} quotas={quotas} quotasLoading={quotasLoading} quotasError={quotasError} availableQuotaTotal={availableQuotaTotal} quotaCapacityTotal={quotaCapacityTotal} />}
           {tab === "Repositories" && <RepositoriesPage repos={filteredRepositories} selectedRepo={selectedRepo} onSelect={setSelectedRepo} search={search} setSearch={setSearch} runs={activeRuns} runsLoading={Boolean(selectedRepo && workflowLoading[selectedRepo.fullName])} runsError={selectedRepo ? workflowErrors[selectedRepo.fullName] : ""} reloadRuns={() => selectedRepo && void loadRuns(selectedRepo, true)} artifacts={artifacts} artifactLoading={artifactLoading} artifactErrors={artifactErrors} expandedRuns={expandedRuns} onLoadArtifacts={loadArtifacts} onDownload={downloadArtifact} repositoriesError={repositoriesError} loading={repositoriesLoading} setToast={setToast} />}
           {tab === "CI reports" && <ReportsPage repos={repositories} selectedRepo={selectedReportRepo} onSelect={(repo) => setReportRepository(repo.fullName)} runs={selectedReportRepo ? storedReports[selectedReportRepo.fullName] ?? [] : []} runsLoading={Boolean(selectedReportRepo && storedReportsLoading[selectedReportRepo.fullName])} runsError={selectedReportRepo ? storedReportsErrors[selectedReportRepo.fullName] : ""} onRefresh={() => selectedReportRepo && void loadStoredReports(selectedReportRepo, true)} onDownload={downloadJunitReport} setToast={setToast} />}
         </div>
@@ -440,7 +484,7 @@ function App() {
   );
 }
 
-function Overview({ user, appSlug, repositories, loading, error, refresh, setToast, setTab }: { user: GitHubUser; appSlug: string; repositories: Repository[]; loading: boolean; error: string; refresh: () => Promise<void>; setToast: (message: string) => void; setTab: (tab: Tab) => void }) {
+function Overview({ user, appSlug, repositories, loading, error, refresh, setToast, setTab, quotas, quotasLoading, quotasError, availableQuotaTotal, quotaCapacityTotal }: { user: GitHubUser; appSlug: string; repositories: Repository[]; loading: boolean; error: string; refresh: () => Promise<void>; setToast: (message: string) => void; setTab: (tab: Tab) => void; quotas: InstallationQuota[]; quotasLoading: boolean; quotasError: string; availableQuotaTotal: number; quotaCapacityTotal: number }) {
   const installUrl = `https://github.com/apps/${encodeURIComponent(appSlug)}/installations/new`;
   return <>
     <div className="page-heading"><div><div className="date-line">GITHUB WORKSPACE <span className="heading-dot" /> LIVE INSTALLATION</div><h1>Welcome, <span>{user.name || user.login}</span></h1><p>Repositories selected for the Reruno GitHub App.</p></div><div className="heading-actions"><button className="outline-button" onClick={() => void refresh()}><Icon name="refresh" size={15} /> Refresh</button>{repositories.length ? <a className="primary-button" href="https://github.com/settings/installations" target="_blank" rel="noreferrer"><Icon name="github" size={16} /> Manage installations</a> : <a className="primary-button" href={installUrl}><Icon name="github" size={16} /> Install Reruno</a>}</div></div>
@@ -448,7 +492,7 @@ function Overview({ user, appSlug, repositories, loading, error, refresh, setToa
       <LiveMetric title="Connected repositories" value={loading ? "…" : String(repositories.length)} note="From your GitHub App installations" icon="repo" tone="violet" />
       <LiveMetric title="Rule-based suspects" value="—" note="Candidate evidence appears in CI reports" icon="pulse" tone="mint" />
       <LiveMetric title="Tests fixed" value="—" note="Available when CI analysis is connected" icon="check" tone="blue" />
-      <LiveMetric title="Investigation quota" value="—" note="Quota tracking is not configured yet" icon="clock" tone="violet" />
+      <LiveMetric title="Quota tokens available" value={quotasLoading ? "…" : String(availableQuotaTotal)} note={`${quotaCapacityTotal} total across separate buckets`} icon="clock" tone="violet" />
     </div>
     <div className="content-grid">
       <section className="panel activity-panel live-setup-panel"><div className="panel-heading"><div><h2>Live integration status</h2><p>GitHub connection and analysis readiness</p></div><span className="status-badge passed"><i /> Connected</span></div>
@@ -461,6 +505,12 @@ function Overview({ user, appSlug, repositories, loading, error, refresh, setToa
         <a className="connect-repo-button" href="https://github.com/settings/installations" target="_blank" rel="noreferrer">Manage repository selection on GitHub <Icon name="external" size={13} /></a>
       </section>
     </div>
+    <section className="panel organization-quotas"><div className="panel-heading"><div><h2>Organization investigation quotas</h2><p>50 tokens per GitHub installation; one token refills every two hours</p></div><span className="status-badge">{quotas.reduce((total, quota) => total + quota.waitingJobs, 0)} waiting</span></div>
+      {quotasLoading && !quotas.length ? <p className="quota-message">Loading installation quotas…</p>
+        : quotasError ? <p className="quota-message error">{quotasError}</p>
+          : quotas.length ? <div className="organization-quota-list">{quotas.map((quota) => <article className="organization-quota" key={quota.installationId}><div className="organization-quota-heading"><strong>{quota.account || `Installation ${quota.installationId}`}</strong><span>{quota.accountType || "GitHub installation"}</span></div><div className="organization-quota-balance"><strong>{quota.availableTokens}</strong><span>of {quota.capacity} tokens available</span></div><div className="quota-track"><span style={{ width: `${quota.availableTokens / quota.capacity * 100}%` }} /></div><p>{quota.waitingJobs ? `${quota.waitingJobs} investigation${quota.waitingJobs === 1 ? "" : "s"} waiting for quota.` : quota.nextRefillAt ? `Next refill: ${new Date(quota.nextRefillAt).toLocaleString()}` : "All quota tokens are available."}</p></article>)}</div>
+            : <p className="quota-message">Install the Reruno GitHub App to see organization quotas.</p>}
+    </section>
     <section className="panel recent-panel readiness-panel"><div className="panel-heading"><div><h2>What happens next?</h2><p>Rule-based suspect evidence is active; model ranking and reruns are next.</p></div><span className="readiness-icon"><Icon name="pulse" /></span></div><div className="readiness-content"><span>1</span><p>Configure selected repositories to upload JUnit XML artifacts from each test workflow.</p><span>2</span><p>Add model ranking and controlled reruns on top of the stored suspect evidence.</p><button className="text-button" onClick={() => setToast("See ARCHITECTURE.md for the analysis and rerun design.")}>View architecture <Icon name="external" size={13} /></button></div></section>
   </>;
 }

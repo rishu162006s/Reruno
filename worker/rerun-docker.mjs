@@ -1,0 +1,469 @@
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { getInstallationToken } from "./github-app-auth.mjs";
+import { inspectNpmProject, resolveNodeImage } from "./npm-rerun-project.mjs";
+
+const OUTPUT_LIMIT = 48 * 1024;
+const SHA_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+
+function appendTail(current, value) {
+  const next = current + value;
+  return next.length > OUTPUT_LIMIT ? next.slice(-OUTPUT_LIMIT) : next;
+}
+
+export function runCommand(command, args, {
+  cwd,
+  env = process.env,
+  signal,
+  timeoutMs,
+  onTimeout,
+  onAbort,
+} = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const error = new Error("Rerun lease was lost.");
+      error.name = "AbortError";
+      reject(error);
+      return;
+    }
+    const startedAt = Date.now();
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    let timer;
+    let child;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    };
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const kill = () => {
+      if (child && child.exitCode === null) child.kill();
+    };
+    const abort = () => {
+      aborted = true;
+      void Promise.resolve(onAbort?.()).then(kill, (error) => {
+        stderr = appendTail(stderr, `\nCancellation error: ${error.message}`);
+        kill();
+      });
+    };
+
+    try {
+      child = spawn(command, args, {
+        cwd,
+        env,
+        shell: false,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      finish(error);
+      return;
+    }
+    signal?.addEventListener("abort", abort, { once: true });
+    child.stdout.on("data", (chunk) => { stdout = appendTail(stdout, chunk.toString()); });
+    child.stderr.on("data", (chunk) => { stderr = appendTail(stderr, chunk.toString()); });
+    child.on("error", (error) => finish(error));
+    child.on("close", (code) => {
+      if (aborted) {
+        const error = new Error("Rerun lease was lost while a command was running.");
+        error.name = "AbortError";
+        finish(error);
+        return;
+      }
+      finish(null, {
+        exitCode: timedOut ? null : code,
+        stdout,
+        stderr,
+        timedOut,
+        durationMs: Date.now() - startedAt,
+      });
+    });
+    if (signal?.aborted) abort();
+    if (Number.isSafeInteger(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        void Promise.resolve(onTimeout?.()).then(kill, (error) => {
+          stderr = appendTail(stderr, `\nTimeout cleanup error: ${error.message}`);
+          kill();
+        });
+      }, timeoutMs);
+    }
+  });
+}
+
+function commandFailure(command, result, secrets = []) {
+  const message = `${command} failed with exit code ${result.exitCode}.`;
+  const error = new Error(message);
+  error.output = secrets.reduce((output, secret) => output.replaceAll(secret, "[REDACTED]"),
+    `${result.stdout}\n${result.stderr}`).trim();
+  return error;
+}
+
+function safeRepositoryName(value) {
+  if (typeof value !== "string" ||
+      !/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(value)) {
+    throw new Error("The stored repository name is invalid.");
+  }
+  return value;
+}
+
+function imageTag(value) {
+  return `reruno/${value}`;
+}
+
+function safeContextPath(relativePath) {
+  const components = relativePath.split(path.sep);
+  if (components.some((part) =>
+    part === ".git" ||
+    part === "node_modules" ||
+    part === ".npm" ||
+    part === ".secrets" ||
+    part === ".npmrc" ||
+    part === ".dockerignore" ||
+    part === ".git-credentials" ||
+    part === ".env" ||
+    part.startsWith(".env."),
+  )) return false;
+  return true;
+}
+
+export async function createDockerRerunExecutor({
+  appId,
+  privateKey,
+  redisClient,
+  apiBase = "https://api.github.com",
+  dockerCommand = "docker",
+  defaultNodeImage = "node:22-bookworm",
+  platform = "linux/amd64",
+  buildTimeoutMs = 10 * 60 * 1000,
+  testTimeoutMs = 10 * 60 * 1000,
+  memoryLimit = "2g",
+  cpuLimit = "2",
+  pidsLimit = 256,
+  workDirectory = os.tmpdir(),
+  runCommandImpl = runCommand,
+}) {
+  if (!appId || !privateKey || !redisClient) {
+    throw new Error("GitHub App credentials and Redis are required for rerun checkouts.");
+  }
+  if (!/^node:[A-Za-z0-9_.-]+$/.test(defaultNodeImage)) {
+    throw new Error("RERUN_NODE_IMAGE must be a versioned official Node image tag.");
+  }
+
+  async function command(args, options = {}) {
+    const result = await runCommandImpl(dockerCommand, args, options);
+    if (result.timedOut) throw new Error(`Docker command timed out: docker ${args[0]}.`);
+    if (result.exitCode !== 0) {
+      throw commandFailure(`docker ${args[0]}`, result);
+    }
+    return result;
+  }
+
+  async function imageExists(tag, signal) {
+    const result = await runCommandImpl(
+      dockerCommand,
+      ["image", "inspect", "--format={{.Id}}", tag],
+      { signal, timeoutMs: 30_000 },
+    );
+    if (result.exitCode === 0) return true;
+    if (/no such image|not found/i.test(`${result.stdout}\n${result.stderr}`)) return false;
+    throw commandFailure("docker image inspect", result);
+  }
+
+  async function stopStaleContainers(packetId, signal) {
+    const prefix = `reruno-${packetId.replace(/-/g, "")}-attempt-`;
+    const result = await runCommandImpl(
+      dockerCommand,
+      ["ps", "--quiet", "--filter", `name=${prefix}`],
+      { signal, timeoutMs: 30_000 },
+    );
+    if (result.exitCode !== 0) throw commandFailure("docker ps", result);
+    const containerIds = result.stdout.trim().split(/\s+/).filter(Boolean);
+    if (containerIds.length) {
+      await command(["rm", "--force", ...containerIds], { signal, timeoutMs: 30_000 });
+    }
+  }
+
+  async function prepare(context, { signal, onPrepared } = {}) {
+    if (!SHA_PATTERN.test(context.commitSha ?? "")) {
+      throw new Error("The stored workflow commit is invalid.");
+    }
+    const repositoryFullName = safeRepositoryName(context.repositoryFullName);
+    if (!Number.isSafeInteger(context.attemptNumber) || context.attemptNumber < 1) {
+      throw new Error("The rerun attempt number is invalid.");
+    }
+    if (typeof context.testName !== "string" || !context.testName.trim()) {
+      const error = new Error("The stored JUnit report does not identify a test name.");
+      error.code = "RERUN_UNSUPPORTED";
+      throw error;
+    }
+    await stopStaleContainers(context.packetId, signal);
+
+    const temporaryRoot = await mkdtemp(path.join(workDirectory, "reruno-rerun-"));
+    const repositoryPath = path.join(temporaryRoot, "repository");
+    const dependencyContext = path.join(temporaryRoot, "dependency-context");
+    const sourceContext = path.join(temporaryRoot, "source-context");
+    await mkdir(dependencyContext);
+    await mkdir(sourceContext);
+    let prepared;
+    try {
+      const tokenResult = await getInstallationToken({
+        installationId: context.installationId,
+        appId,
+        privateKey,
+        redisClient,
+        apiBase,
+      });
+      const tokenHeader = `AUTHORIZATION: basic ${Buffer.from(
+        `x-access-token:${tokenResult.token}`,
+      ).toString("base64")}`;
+      const credential = tokenHeader.slice("AUTHORIZATION: basic ".length);
+      const gitSecrets = [tokenResult.token, credential, tokenHeader];
+      const gitEnv = {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+        GIT_CONFIG_VALUE_0: tokenHeader,
+      };
+      const repositoryUrl = `https://github.com/${repositoryFullName}.git`;
+      const clone = await runCommandImpl("git", [
+        "clone",
+        "--filter=blob:none",
+        "--no-checkout",
+        "--depth",
+        "1",
+        repositoryUrl,
+        repositoryPath,
+      ], { env: gitEnv, signal, timeoutMs: buildTimeoutMs });
+      if (clone.exitCode !== 0) throw commandFailure("git clone", clone, gitSecrets);
+      const fetch = await runCommandImpl("git", [
+        "-C", repositoryPath, "fetch", "--depth", "1", "origin", context.commitSha,
+      ], { env: gitEnv, signal, timeoutMs: buildTimeoutMs });
+      if (fetch.exitCode !== 0) throw commandFailure("git fetch", fetch, gitSecrets);
+      const checkout = await runCommandImpl("git", [
+        "-C", repositoryPath, "checkout", "--detach", context.commitSha,
+      ], { env: gitEnv, signal, timeoutMs: buildTimeoutMs });
+      if (checkout.exitCode !== 0) throw commandFailure("git checkout", checkout, gitSecrets);
+      const head = await runCommandImpl("git", [
+        "-C", repositoryPath, "rev-parse", "HEAD",
+      ], { env: gitEnv, signal, timeoutMs: 30_000 });
+      if (head.exitCode !== 0) throw commandFailure("git rev-parse", head, gitSecrets);
+      if (head.stdout.trim().toLowerCase() !== context.commitSha.toLowerCase()) {
+        throw new Error("The checkout does not match the stored workflow commit.");
+      }
+      await rm(path.join(repositoryPath, ".git"), { recursive: true, force: true });
+
+      const project = await inspectNpmProject(repositoryPath);
+      const testCommand = project.testCommandFor(context.testName);
+      const nodeImage = await resolveNodeImage(project.packageJson, repositoryPath, defaultNodeImage);
+      if (!/^node:[A-Za-z0-9_.-]+$/.test(nodeImage)) {
+        throw new Error("The repository requests an unsupported Node runtime.");
+      }
+      const pull = await runCommandImpl(
+        dockerCommand,
+        ["pull", "--platform", platform, nodeImage],
+        { signal, timeoutMs: buildTimeoutMs },
+      );
+      if (pull.exitCode !== 0) throw commandFailure("docker pull", pull);
+      const digestResult = await command([
+        "image", "inspect", "--format={{index .RepoDigests 0}}", nodeImage,
+      ], { signal, timeoutMs: 30_000 });
+      const baseDigest = digestResult.stdout.trim();
+      if (!/^.+@sha256:[a-f0-9]{64}$/i.test(baseDigest)) {
+        throw new Error("Docker did not return an immutable Node base-image digest.");
+      }
+      const nodeVersionResult = await command([
+        "run", "--rm", "--platform", platform, "--network", "none",
+        "--entrypoint", "node", nodeImage, "--version",
+      ], { signal, timeoutMs: 30_000 });
+      const npmVersionResult = await command([
+        "run", "--rm", "--platform", platform, "--network", "none",
+        "--entrypoint", "npm", nodeImage, "--version",
+      ], { signal, timeoutMs: 30_000 });
+      const nodeVersion = nodeVersionResult.stdout.trim();
+      const npmVersion = npmVersionResult.stdout.trim();
+      const imageCacheKey = createHash("sha256")
+        .update([
+          String(context.installationId),
+          project.lockfileSha256,
+          project.packageJsonSha256,
+          baseDigest,
+          platform,
+          nodeVersion,
+          npmVersion,
+        ].join("\n"))
+        .digest("hex");
+      const dependencyImage = imageTag(`deps:${imageCacheKey}`);
+      if (!await imageExists(dependencyImage, signal)) {
+        await writeFile(path.join(dependencyContext, "package.json"),
+          await readFile(path.join(repositoryPath, "package.json")));
+        await writeFile(path.join(dependencyContext, project.lockfileName), project.lockfile);
+        await writeFile(path.join(dependencyContext, "Dockerfile"), [
+          `FROM ${baseDigest} AS base`,
+          "FROM base AS dependencies",
+          "WORKDIR /workspace",
+          "COPY --chown=node:node package.json ./",
+          `COPY --chown=node:node ${project.lockfileName} ./`,
+          "RUN chown node:node /workspace",
+          "USER node",
+          "RUN npm ci --ignore-scripts --no-audit --no-fund && mkdir -p node_modules",
+          "FROM base",
+          "WORKDIR /workspace",
+          "COPY --from=dependencies --chown=node:node /workspace/node_modules ./node_modules",
+          "RUN chown node:node /workspace",
+          "USER node",
+          "",
+        ].join("\n"));
+        const build = await runCommandImpl(dockerCommand, [
+          "build",
+          "--platform", platform,
+          "--network", "default",
+          "--memory", memoryLimit,
+          "--tag", dependencyImage,
+          "--file", path.join(dependencyContext, "Dockerfile"),
+          dependencyContext,
+        ], { signal, timeoutMs: buildTimeoutMs });
+        if (build.timedOut) throw new Error("Dependency image build timed out.");
+        if (build.exitCode !== 0) throw commandFailure("dependency image build", build);
+      }
+
+      await cp(repositoryPath, sourceContext, {
+        recursive: true,
+        filter: (source) => {
+          const relative = path.relative(repositoryPath, source);
+          return relative === "" || safeContextPath(relative);
+        },
+      });
+      const finalImageKey = createHash("sha256")
+        .update(`${context.installationId}\n${repositoryFullName}\n${context.commitSha}\n${imageCacheKey}`)
+        .digest("hex");
+      const runImage = imageTag(`run:${finalImageKey}`);
+      if (!await imageExists(runImage, signal)) {
+        await writeFile(path.join(sourceContext, "Dockerfile"), [
+          `FROM ${dependencyImage}`,
+          "WORKDIR /workspace",
+          "COPY --chown=node:node . /workspace",
+          "RUN chown node:node /workspace",
+          "USER node",
+          "RUN npm rebuild --no-audit --no-fund && \\",
+          "  npm run preinstall --if-present && \\",
+          "  npm run install --if-present && \\",
+          "  npm run postinstall --if-present && \\",
+          "  npm run prepare --if-present",
+          "",
+        ].join("\n"));
+        const build = await runCommandImpl(dockerCommand, [
+          "build",
+          "--platform", platform,
+          "--network", "default",
+          "--memory", memoryLimit,
+          "--tag", runImage,
+          "--file", path.join(sourceContext, "Dockerfile"),
+          sourceContext,
+        ], { signal, timeoutMs: buildTimeoutMs });
+        if (build.timedOut) throw new Error("Rerun image build timed out.");
+        if (build.exitCode !== 0) throw commandFailure("rerun image build", build);
+      }
+
+      prepared = {
+        temporaryRoot,
+        imageName: runImage,
+        containerName: `reruno-${context.packetId.replace(/-/g, "")}-attempt-${context.attemptNumber}`,
+        repositoryFullName,
+        commitSha: context.commitSha,
+        testName: context.testName,
+        testArgs: testCommand.args,
+        testCommand: `npm ${testCommand.args.join(" ")}`,
+        testScope: testCommand.scope,
+        metadata: {
+          repositoryFullName,
+          commitSha: context.commitSha,
+          testName: context.testName,
+          testCommand: `npm ${testCommand.args.join(" ")}`,
+          lockfileName: project.lockfileName,
+          lockfileSha256: project.lockfileSha256,
+          packageJsonSha256: project.packageJsonSha256,
+          imageCacheKey,
+          dependencyImage,
+          nodeVersion,
+          npmVersion,
+          dependencies: project.dependencies,
+        },
+      };
+      await onPrepared?.(prepared.metadata);
+      return prepared;
+    } catch (error) {
+      await rm(temporaryRoot, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  async function execute(prepared, { signal } = {}) {
+    const args = [
+      "run",
+      "--rm",
+      "--platform", platform,
+      "--name", prepared.containerName,
+      "--network", "none",
+      "--memory", memoryLimit,
+      "--cpus", cpuLimit,
+      "--pids-limit", String(pidsLimit),
+      "--cap-drop", "ALL",
+      "--security-opt", "no-new-privileges",
+      "--user", "node",
+      "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
+      "--workdir", "/workspace",
+      "--env", "CI=true",
+      "--env", "NODE_ENV=test",
+      "--env", `RERUNO_TEST_NAME=${prepared.testName}`,
+      prepared.imageName,
+      "npm",
+      ...prepared.testArgs,
+    ];
+    const startedAt = Date.now();
+    const result = await runCommandImpl(dockerCommand, args, {
+      signal,
+      timeoutMs: testTimeoutMs,
+      onTimeout: async () => {
+        await runCommandImpl(dockerCommand, [
+          "stop", "--time", "2", prepared.containerName,
+        ], { timeoutMs: 10_000 });
+      },
+      onAbort: async () => {
+        await runCommandImpl(dockerCommand, [
+          "stop", "--time", "2", prepared.containerName,
+        ], { timeoutMs: 10_000 });
+      },
+    });
+    const outputExcerpt = `${result.stdout}\n${result.stderr}`.trim();
+    return {
+      status: result.timedOut ? "timed_out" : result.exitCode === 0 ? "passed" : "failed",
+      exitCode: result.exitCode,
+      durationMs: Date.now() - startedAt,
+      outputExcerpt,
+      errorMessage: result.timedOut ? "Rerun exceeded its configured timeout." : null,
+    };
+  }
+
+  async function cleanup(prepared) {
+    if (prepared?.temporaryRoot) {
+      await rm(prepared.temporaryRoot, { recursive: true, force: true });
+    }
+  }
+
+  return { prepare, execute, cleanup };
+}

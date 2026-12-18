@@ -13,6 +13,7 @@
     "start": "node server/index.mjs",
     "start:worker": "tsx worker/ingest.mjs",
     "start:ml-scoring": "node worker/ml-scoring.mjs",
+    "start:rerun": "node worker/rerun.mjs",
     "dev:ml-scoring": "node worker/ml-scoring.mjs",
     "test": "node --test server/*.test.mjs worker/*.test.mjs && npm run test:packet",
     "test:ci": "node -e \"require('node:fs').mkdirSync('test-results', { recursive: true })\" && node --test --test-reporter=junit --test-reporter-destination=test-results/junit.xml server/*.test.mjs worker/*.test.mjs && npm run test:packet -- --reporter=junit --outputFile=test-results/vitest-junit.xml",
