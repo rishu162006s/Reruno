@@ -76,6 +76,8 @@ jobs:
         run: npm ci
       - name: Run tests with JUnit reporting
         run: npm run test:ci
+      - name: Run full issue creation end-to-end test
+        run: npm run test:issue-e2e
       - name: Install lightweight explanation test dependency
         run: python -m pip install --disable-pip-version-check -r reruno_model_files/test-requirements.txt
       - name: Run Gemini explanation and schema tests

@@ -17,3 +17,5 @@ test-results/
 !/reruno_model_files/test-requirements.txt
 !/reruno_model_files/model.json
 /reruno_mode_files/
+.neon
+.secrets/

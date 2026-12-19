@@ -48,6 +48,22 @@ test("selects targeted test commands only for recognized test runners", () => {
     },
   );
   assert.deepEqual(
+    getNpmTestCommand({ scripts: { test: "jest" } }, "  intermittent   test - Reruno detection  "),
+    {
+      args: ["test", "--", "--runInBand", "--testNamePattern", "intermittent   test - Reruno detection"],
+      scope: "targeted",
+      runner: "jest",
+    },
+  );
+  assert.deepEqual(
+    getNpmTestCommand({ scripts: { test: "vitest run" } }, "  case  ").args,
+    ["test", "--", "--run", "-t", "  case  "],
+  );
+  assert.deepEqual(
+    getNpmTestCommand({ scripts: { test: "mocha" } }, "  case  ").args,
+    ["test", "--", "--grep", "  case  "],
+  );
+  assert.deepEqual(
     getNpmTestCommand({ scripts: { test: "node --test" } }, "node test", { concurrency: 4 }),
     {
       args: ["test", "--", "--test-name-pattern=node test", "--test-concurrency=4"],

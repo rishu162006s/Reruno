@@ -18,11 +18,13 @@
     "dev:ml-scoring": "node worker/ml-scoring.mjs",
     "test": "node --test server/*.test.mjs worker/*.test.mjs && npm run test:packet",
     "test:ci": "node -e \"require('node:fs').mkdirSync('test-results', { recursive: true })\" && node --test --test-reporter=junit --test-reporter-destination=test-results/junit.xml server/*.test.mjs worker/*.test.mjs && npm run test:packet -- --reporter=junit --outputFile=test-results/vitest-junit.xml",
+    "test:issue-e2e": "tsx --test server/issue-e2e.integration.test.ts",
     "test:packet": "tsc --noEmit --target ES2020 --module ESNext --moduleResolution Bundler --strict --skipLibCheck --types node --lib ES2020 server/ml-packet.ts server/ml-packet.test.ts server/ml-packet-export.ts server/ml-packet-export.test.ts server/explanation-evidence.ts server/explanation-evidence.test.ts && vitest run server/ml-packet.test.ts server/ml-packet-export.test.ts server/explanation-evidence.test.ts",
     "export:ml-packets": "tsx server/ml-packet-export.ts"
   },
   "dependencies": {
     "@octokit/rest": "^22.0.1",
+    "@upstash/redis": "^1.41.1",
     "@vitejs/plugin-react": "^4.3.4",
     "bullmq": "5.58.9",
     "connect-redis": "^8.0.2",

@@ -11,6 +11,8 @@ const packetId = "d9428888-122b-5aa9-8c28-9a9e3b03b6d3";
 function createDockerMock({
   state = { ExitCode: 0, OOMKilled: false, Error: "" },
   logs = "1 test passed\n",
+  packageJson,
+  packageLock,
 } = {}) {
   const calls = [];
   const builtImages = new Set();
@@ -22,12 +24,12 @@ function createDockerMock({
       if (command === "git" && args[0] === "clone") {
         const repoPath = args[args.length - 1];
         await mkdir(repoPath, { recursive: true });
-        await writeFile(path.join(repoPath, "package.json"), JSON.stringify({
+        await writeFile(path.join(repoPath, "package.json"), JSON.stringify(packageJson ?? {
           name: "fixture",
           scripts: { test: "vitest run" },
           devDependencies: { vitest: "3.2.4" },
         }));
-        await writeFile(path.join(repoPath, "package-lock.json"), JSON.stringify({
+        await writeFile(path.join(repoPath, "package-lock.json"), JSON.stringify(packageLock ?? {
           name: "fixture",
           lockfileVersion: 3,
           packages: {
@@ -97,7 +99,10 @@ function createDockerMock({
           await assert.rejects(access(path.join(context, ".npmrc")));
           await assert.rejects(access(path.join(context, ".dockerignore")));
           await assert.rejects(access(path.join(context, ".secrets")));
-          assert.equal(await readFile(path.join(context, "package.json"), "utf8").then(JSON.parse).then((pkg) => pkg.name), "fixture");
+          assert.equal(
+            await readFile(path.join(context, "package.json"), "utf8").then(JSON.parse).then((pkg) => pkg.name),
+            packageJson?.name ?? "fixture",
+          );
           assert.match(await readFile(path.join(context, "Dockerfile"), "utf8"), /reruno-timer-delay\.cjs/);
           assert.match(await readFile(path.join(context, ".reruno-timer-delay.cjs"), "utf8"), /RERUNO_TIMER_DELAY_MS/);
         }
@@ -173,9 +178,15 @@ test("checks out the exact commit, caches images, and runs tests without network
     assert.equal(testArgs[testArgs.indexOf("--network") + 1], "none");
     assert.equal(testArgs.includes("--volume"), false);
     assert.ok(testArgs.includes("--read-only"));
+    assert.ok(testArgs.includes("--user"));
+    assert.equal(testArgs[testArgs.indexOf("--user") + 1], "node");
+    assert.ok(testArgs.includes("--cap-drop"));
+    assert.equal(testArgs[testArgs.indexOf("--cap-drop") + 1], "ALL");
+    assert.ok(testArgs.includes("--security-opt"));
+    assert.equal(testArgs[testArgs.indexOf("--security-opt") + 1], "no-new-privileges");
     assert.equal(testArgs.includes("--rm"), false);
     assert.equal(testArgs[testArgs.indexOf("--memory-swap") + 1], "2g");
-    assert.ok(testArgs.some((value) => value.startsWith("/tmp:rw,noexec,nosuid,nodev")));
+    assert.ok(testArgs.includes("/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777"));
     await executor.cleanup(prepared);
 
     await executor.prepare(context);
@@ -183,6 +194,73 @@ test("checks out the exact commit, caches images, and runs tests without network
       call.command === "docker" && call.args[0] === "build",
     ).length, 2);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("routes Jest JUnit output to writable tmpfs and preserves reporter filename and sandbox", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "reruno-docker-jest-"));
+  const docker = createDockerMock({
+    packageJson: {
+      name: "jest-fixture",
+      scripts: { test: "jest --ci --runInBand --reporters=default --reporters=jest-junit" },
+      devDependencies: { jest: "29.7.0", "jest-junit": "16.0.0" },
+      "jest-junit": { outputDirectory: "reports", outputName: "custom-junit.xml" },
+    },
+    packageLock: {
+      name: "jest-fixture",
+      lockfileVersion: 3,
+      packages: {
+        "": { name: "jest-fixture" },
+        "node_modules/jest": { version: "29.7.0" },
+        "node_modules/jest-junit": { version: "16.0.0" },
+      },
+    },
+  });
+  const executor = await createDockerRerunExecutor({
+    appId: "123",
+    privateKey: "PRIVATE KEY",
+    redisClient: { get: async () => "fake-token", set: async () => {} },
+    workDirectory: root,
+    runCommandImpl: docker.runCommandImpl,
+  });
+  let prepared;
+  try {
+    prepared = await executor.prepare({
+      packetId,
+      attemptNumber: 1,
+      installationId: 456,
+      repositoryFullName: "owner/repository",
+      commitSha,
+      testName: " intermittent test - Reruno detection ",
+    });
+    assert.equal(prepared.testRunner, "jest");
+    assert.equal(prepared.testArgs.at(-1), "intermittent test - Reruno detection");
+    const base = executor.configure(prepared);
+    assert.equal(base.environment.JEST_JUNIT_OUTPUT_DIR, "/tmp/reruno-reports");
+    assert.equal(Object.hasOwn(base.environment, "JEST_JUNIT_OUTPUT_NAME"), false);
+    for (const arm of ["timezone_utc", "timezone_pacific", "timer_delay"]) {
+      assert.equal(executor.configure(prepared, arm).environment.JEST_JUNIT_OUTPUT_DIR, "/tmp/reruno-reports");
+    }
+
+    const outcome = await executor.execute(prepared);
+    assert.equal(outcome.status, "passed");
+    const args = docker.calls.find((call) =>
+      call.command === "docker" && call.args[0] === "run" && !call.args.includes("--entrypoint"),
+    ).args;
+    assert.ok(args.includes("JEST_JUNIT_OUTPUT_DIR=/tmp/reruno-reports"));
+    assert.ok(args.includes("--read-only"));
+    assert.ok(args.includes("/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777"));
+    assert.ok(args.includes("--network"));
+    assert.equal(args[args.indexOf("--network") + 1], "none");
+    assert.ok(args.includes("--user"));
+    assert.equal(args[args.indexOf("--user") + 1], "node");
+    assert.ok(args.includes("--cap-drop"));
+    assert.equal(args[args.indexOf("--cap-drop") + 1], "ALL");
+    assert.ok(args.includes("--security-opt"));
+    assert.equal(args[args.indexOf("--security-opt") + 1], "no-new-privileges");
+  } finally {
+    await executor.cleanup(prepared);
     await rm(root, { recursive: true, force: true });
   }
 });

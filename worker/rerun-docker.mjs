@@ -465,16 +465,19 @@ export async function createDockerRerunExecutor({
 
   function configure(prepared, perturbationArm = null) {
     let runCpuLimit = cpuLimit;
-    let environment = {};
+    let environment = prepared.testRunner === "jest"
+      ? { JEST_JUNIT_OUTPUT_DIR: "/tmp/reruno-reports" }
+      : {};
     let testArgs = prepared.testArgs;
     if (perturbationArm === "cpu_low") {
       runCpuLimit = String(Math.max(0.25, Number(cpuLimit) / 2));
     } else if (perturbationArm === "cpu_high") {
       runCpuLimit = String(Math.min(8, Number(cpuLimit) * 1.5));
     } else if (perturbationArm === "timezone_utc") {
-      environment = { TZ: "UTC", LANG: "C.UTF-8", LC_ALL: "C.UTF-8" };
+      environment = { ...environment, TZ: "UTC", LANG: "C.UTF-8", LC_ALL: "C.UTF-8" };
     } else if (perturbationArm === "timezone_pacific") {
       environment = {
+        ...environment,
         TZ: "America/Los_Angeles",
         LANG: "en_US.UTF-8",
         LC_ALL: "en_US.UTF-8",
@@ -507,6 +510,7 @@ export async function createDockerRerunExecutor({
       }
     } else if (perturbationArm === "timer_delay") {
       environment = {
+        ...environment,
         RERUNO_TIMER_DELAY_MS: "50",
         NODE_OPTIONS: "--require=/opt/reruno-timer-delay.cjs",
       };
@@ -541,7 +545,7 @@ export async function createDockerRerunExecutor({
       "--security-opt", "no-new-privileges",
       "--user", "node",
       "--read-only",
-      "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=256m",
+      "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777",
       "--workdir", "/workspace",
       "--env", "CI=true",
       "--env", "NODE_ENV=test",

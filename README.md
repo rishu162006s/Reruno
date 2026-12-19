@@ -66,6 +66,8 @@ npm run build
 
 `npm test` skips the PostgreSQL and Redis integration tests unless `DATABASE_URL` and `REDIS_URL` point to running services. CI starts both services and runs `npm run test:ci`, which uses Node's JUnit reporter and writes `test-results/junit.xml`. Rerun executor unit tests use mocked Git and Docker commands; the PostgreSQL lease-recovery and campaign-stage test runs in CI with the database service. To additionally exercise a synthetic repository against the local Docker Engine, run `$env:RERUN_DOCKER_INTEGRATION='1'; node --test worker/rerun-docker.integration.test.mjs` in PowerShell.
 
+CI also runs `npm run test:issue-e2e` with its MongoDB and Redis services. This follows one investigation through OAuth, Mongo evidence collection and explanation caching, issue creation and hash deduplication through Octokit, Redis Pub/Sub, and authenticated Socket.IO delivery. GitHub's REST API is served by a local HTTP fixture in this deterministic test; the separate manual live GitHub test creates and closes a real issue in a configured disposable repository.
+
 With both services available, `server/ingest-e2e.integration.test.mjs` exercises signed webhook attempts through BullMQ, the ingest worker, JUnit parsing, the rule-based suspect detector, PostgreSQL persistence, and XML retrieval. It uses real Redis and PostgreSQL while mocking GitHub's API. `worker/suspect-detector.test.mjs` covers the deterministic thresholds and evidence signals; a real GitHub delivery additionally requires a configured GitHub App and public HTTPS webhook URL.
 
 ## What it does

@@ -92,7 +92,7 @@ export function getNpmTestCommand(packageJson, testName, { concurrency } = {}) {
     const args = ["test", "--"];
     if (concurrency) args.push("--maxWorkers", String(concurrency));
     else args.push("--runInBand");
-    args.push("--testNamePattern", pattern);
+    args.push("--testNamePattern", escapeTestPattern(testName.trim()));
     return { args, scope: "targeted", runner: "jest" };
   }
   if (/\bmocha\b/i.test(script)) {
